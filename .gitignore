@@ -1,0 +1,16 @@
+# build artifacts
+/tmp/
+nw-*
+
+# python
+__pycache__/
+*.pyc
+
+# gguf models (large, downloaded separately)
+models/
+
+# benchmark results (regenerable)
+results/
+
+# editor
+*.swp
