@@ -9,6 +9,8 @@ windowed KV-cache tier.
 Embedded by the **NeuroWare** platform (`neuroware/` package, which plugs in
 via this directory).
 
+## Built from borrowed bits of multiple inference engines (llama.cpp-ish, the vector engine, etc.) — a modern, device-agnostic reader + forward pass for abnormal and non-standard compute platforms.
+
 ## Build
 
     g++ -std=c++17 -O2 -I core core/engine.cpp core/forward.cpp core/test_forward.cpp -o /tmp/nw-test-forward -ldl
