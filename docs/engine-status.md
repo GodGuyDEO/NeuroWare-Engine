@@ -141,3 +141,33 @@ recalled 0 and answered "The throttle limit is 100%" (hallucinated, no 82). The
 1.5B degenerates after the first sentence on greedy decode — a model limit, not
 the wiring. The adapter re-prefills the whole assembly per turn; the rolling
 hot-tail (append-only after the first turn) is the next optimization.
+### Partial recompute (2026-12-08)
+
+`Forward::recompute_block_keep_tail(start)` rebuilds one block in place from
+the token history with the resident tail untouched, and restores `next_pos_`
+to the prompt end (the old version reset it to the target boundary, so the
+next token overwrote the first tail token). `nwkv_shim.cpp` exposes it plus
+a last-position logits hook; `rce/kv_neuroware.py` adds
+`NeuroWareKVBlockManager._can_partial` / `recompute_assembly_partial`:
+prefetch an in-window target, rebuild it, keep the tail. The guard requires
+room in the slab (`position + block <= window`) because prefetching a full
+slab evicts the oldest blocks — exactly the context before the target — and
+the rebuild would then run against a missing prefix; otherwise the manager
+falls back to prefetch or assembly.
+
+Validation: `core/test_partial_recompute.cpp` (resident and
+evicted-target/tail-resident cases, synthetic 2-layer model, max_rel=0 on
+target/hot/probe, position preserved; built by `build.sh --all`). Real
+Qwen2.5-1.5B: the manager evicts a 64-token block with a 576-token resident
+tail, prefetches and rebuilds it; the query logits before and after are
+bit-identical (max_rel=0) and the position does not move. The benchmark's
+in-window partial case is 2.515 s vs 20.461 s assembly on the same 1536-token
+corpus (an earlier 13.4 s figure was a cold first recompute, not steady
+state). `tests/test_kv_neuroware.py::test_partial_recompute_preserves_kv`
+covers it in the suite; all 34 RCE tests and the C++ suite pass.
+
+Caveat: the GL shim backend is not deterministic across separate engine
+instances at long context (two fresh engines doing the same 1536-token
+prefill differ by ~0.5 max_rel). Compare KV before/after within one engine
+instance, as the test does; cross-engine generation comparisons are only
+meaningful at short context.
