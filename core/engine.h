@@ -132,6 +132,10 @@ struct WeightMatrix {
     // Repacking per token measured 0.6 GB/s and dominated the decode step;
     // repacking once and uploading from here runs at the link speed instead.
     std::vector<uint32_t> host_packed;
+    // CPU scalar device: dequantized fp32 copy, built once in pack_weights.
+    // The per-element dequant in the gemv loop measured ~400 Mops/s; this is
+    // the same values in the same order, just amortized over the whole matrix.
+    std::vector<float> deq;
 };
 
 struct Device {

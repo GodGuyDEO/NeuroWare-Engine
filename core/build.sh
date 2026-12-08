@@ -9,7 +9,7 @@
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 CXX=${CXX:-g++}
-FLAGS="-std=c++17 -O2 -g -I $HERE"
+FLAGS="-std=c++17 -O2 -g -fopenmp -I $HERE"
 
 build() {
     name=$1; shift
@@ -26,6 +26,7 @@ if [ "$1" = "--all" ]; then
     build test-forward-block "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/test_forward_block.cpp"
     build test-partial "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/test_partial_recompute.cpp"
     build test-qwen35-inspect "$HERE/engine.cpp" "$HERE/test_qwen35_inspect.cpp"
+    build test-qwen35-forward "$HERE/engine.cpp" "$HERE/qwen35.cpp" "$HERE/tokenizer.cpp" "$HERE/test_qwen35_forward.cpp"
     build gen          "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/tokenizer.cpp" "$HERE/generate.cpp"
     build bench        "$HERE/engine.cpp" "$HERE/bench.cpp"
     # Shared lib for the Python RCE KV adapter (ctypes).

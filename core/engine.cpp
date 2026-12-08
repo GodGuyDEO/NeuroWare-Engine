@@ -658,6 +658,14 @@ struct CpuDevice final : Device {
         w->N = N;
         w->native = src;               // the CPU reads the GGUF bytes directly
         w->row_words = packed_row_words(type, K);
+        const size_t row = native_row_bytes(type, K);
+        w->deq.resize(size_t(K) * N);
+        #pragma omp parallel for schedule(static)
+        for (int n = 0; n < N; ++n) {
+            const uint8_t * r = src + size_t(n) * row;
+            float * d = w->deq.data() + size_t(n) * K;
+            for (int k = 0; k < K; ++k) d[k] = dequant_one(r, k, type);
+        }
         return w;
     }
 
@@ -667,6 +675,17 @@ struct CpuDevice final : Device {
         const float * xp = reinterpret_cast<const float *>(x.host.data());
         float * yp = reinterpret_cast<float *>(y.host.data());
         const size_t row = native_row_bytes(w.type, w.K);
+        if (!w.deq.empty()) {
+            const float * wp = w.deq.data();
+            #pragma omp parallel for schedule(static)
+            for (int n = 0; n < rows; ++n) {
+                const float * r = wp + size_t(row0 + n) * w.K;
+                double acc = 0.0;
+                for (int k = 0; k < w.K; ++k) acc += double(r[k]) * double(xp[k]);
+                yp[row0 + n] = float(acc);
+            }
+            return;
+        }
         for (int n = 0; n < rows; n++) {
             const uint8_t * r = ap + size_t(row0 + n) * row;
             double acc = 0.0;
@@ -686,6 +705,17 @@ struct CpuDevice final : Device {
         const float * xp = reinterpret_cast<const float *>(x.host.data());
         float * yp = reinterpret_cast<float *>(y.host.data());
         const size_t row = native_row_bytes(w.type, w.K);
+        if (!w.deq.empty()) {
+            const float * wp = w.deq.data();
+            #pragma omp parallel for schedule(static)
+            for (int n = 0; n < rows; ++n) {
+                const float * r = wp + size_t(row0 + n) * w.K;
+                double acc = double(yp[row0 + n]);
+                for (int k = 0; k < w.K; ++k) acc += double(r[k]) * double(xp[k]);
+                yp[row0 + n] = float(acc);
+            }
+            return;
+        }
         for (int n = 0; n < rows; n++) {
             const uint8_t * r = ap + size_t(row0 + n) * row;
             double acc = double(yp[row0 + n]);
