@@ -24,11 +24,12 @@ if [ "$1" = "--all" ]; then
     build test-texattn "$HERE/engine.cpp" "$HERE/test_texattn.cpp"
     build test-kvt-blocks "$HERE/engine.cpp" "$HERE/test_kvt_blocks.cpp"
     build test-forward-block "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/test_forward_block.cpp"
+    build test-partial "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/test_partial_recompute.cpp"
     build gen          "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/tokenizer.cpp" "$HERE/generate.cpp"
     build bench        "$HERE/engine.cpp" "$HERE/bench.cpp"
     # Shared lib for the Python RCE KV adapter (ctypes).
     $CXX $FLAGS -shared -fPIC "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/tokenizer.cpp" "$HERE/nwkv_shim.cpp" -o /tmp/libnwkvshim.so -ldl
-    echo "built: nw-test-core nw-test-forward nw-test-gen nw-test-tok nw-test-texattn nw-test-kvt-blocks nw-test-forward-block nw-gen nw-bench libnwkvshim"
+    echo "built: nw-test-core nw-test-forward nw-test-gen nw-test-tok nw-test-texattn nw-test-kvt-blocks nw-test-forward-block nw-test-partial nw-gen nw-bench libnwkvshim"
     exit 0
 fi
 

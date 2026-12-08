@@ -25,6 +25,7 @@ struct NwKV {
     std::unique_ptr<nw::Device> dev;
     std::unique_ptr<nw::Forward> f;
     std::vector<int> history;
+    std::vector<float> last_logits;
     int block_size = 0;
     int window_tokens = 0;
     int max_pos = 0;
@@ -94,7 +95,8 @@ int nwkv_ensure_ids(void *handle, const int32_t *ids, int n) {
     std::vector<int> v(ids, ids + n);
     std::vector<float> logits;
     std::string err;
-    if (!h->f->prefill(v, nullptr, err)) { h->err = err; return -1; }
+    if (!h->f->prefill(v, &logits, err)) { h->err = err; return -1; }
+    h->last_logits = std::move(logits);
     h->history.insert(h->history.end(), v.begin(), v.end());
     return h->f->position();
 }
@@ -105,11 +107,13 @@ int nwkv_reset_ids(void *handle, const int32_t *ids, int n) {
     NWKV_HANDLE(handle);
     h->f->reset();
     h->history.clear();
+    h->last_logits.clear();
     if (n <= 0) return 0;
     std::vector<int> v(ids, ids + n);
     std::vector<float> logits;
     std::string err;
-    if (!h->f->prefill(v, nullptr, err)) { h->err = err; return -1; }
+    if (!h->f->prefill(v, &logits, err)) { h->err = err; return -1; }
+    h->last_logits = std::move(logits);
     h->history.insert(h->history.end(), v.begin(), v.end());
     return h->f->position();
 }
@@ -125,6 +129,19 @@ int nwkv_evict(void *handle, int start) {
     NWKV_HANDLE(handle);
     for (auto &L : h->f->layers)
         if (!L.block_evict(start)) { h->err = "block_evict failed"; return -1; }
+    return 0;
+}
+
+// Recompute the block at `start` in place, keeping the tail resident. The
+// context before `start` must already be resident; the target is prefetched
+// from its archive slot if needed, then rebuilt with the same context. The
+// tail after `start` is not re-run. Used when the archive copy may be stale
+// and the tail is resident: recompute the target, keep the tail.
+int nwkv_recompute_keep_tail(void *handle, int start) {
+    NWKV_HANDLE(handle);
+    std::vector<float> logits;
+    std::string err;
+    if (!h->f->recompute_block_keep_tail(start, logits, err)) { h->err = err; return -1; }
     return 0;
 }
 
@@ -180,6 +197,17 @@ int nwkv_archived_starts(void *handle, int *out, int max) {
 int nwkv_block_tokens(void *handle, int start) {
     NWKV_HANDLE(handle);
     return h->f->layers[0].block_tokens_at(start);
+}
+
+// Last-position logits from the most recent prefill/step (the shim keeps them
+// for the Python manager's correctness checks).
+int nwkv_logits(void *handle, float *out, int max) {
+    NWKV_HANDLE(handle);
+    if (out == nullptr || max <= 0) return -1;
+    const int n = int(h->last_logits.size());
+    if (n == 0 || n > max) return -1;
+    std::copy(h->last_logits.begin(), h->last_logits.end(), out);
+    return n;
 }
 
 long long nwkv_resident_bytes(void *handle) {

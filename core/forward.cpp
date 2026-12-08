@@ -686,4 +686,25 @@ bool Forward::recompute_block(int start, std::string & err) {
     return true;
 }
 
+// Rebuild only the block at `start` in place. The context before `start` and
+// the tail after it are already resident; the target's K/V are overwritten in
+// its slab slot and the tail is not re-run. Requires the target block to be
+// resident (the manager ensures this); returns the target's last logits.
+bool Forward::recompute_block_keep_tail(int start, std::vector<float> & logits, std::string & err) {
+    if (!block_mode_) { err = "block mode not enabled"; return false; }
+    if (start < 0 || start >= next_pos_) { err = "block start out of range"; return false; }
+    const int end = next_pos_;
+    const int target_end = std::min(start + block_size_, end);
+    for (auto & L : layers) {
+        if (!L.block_begin(start, target_end - start)) { err = "block_begin failed"; return false; }
+    }
+    std::vector<int> target(tokens_.begin() + start, tokens_.begin() + target_end);
+    if (!run_range(target, start, &logits, err, false)) return false;
+    for (auto & L : layers) L.block_end();
+    // The tail after the target is still resident and its absolute positions
+    // are unchanged: restore the prompt end rather than the target boundary.
+    next_pos_ = end;
+    return true;
+}
+
 }  // namespace nw

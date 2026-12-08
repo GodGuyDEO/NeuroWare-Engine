@@ -374,6 +374,11 @@ struct Forward {
     // `start` (the block becomes the newest, resident block and is pinned).
     // The tokens after the block are not re-run; the caller re-feeds them.
     bool recompute_block(int start, std::string & err);
+    // Partial recompute: rebuild the block at `start` in place while keeping
+    // the tail after it resident. The block's context before `start` must
+    // already be resident; the tail is not re-run. The caller (the RCE manager)
+    // uses this to recompute a recalled target without re-prefilling the hot.
+    bool recompute_block_keep_tail(int start, std::vector<float> & logits, std::string & err);
     int position() const { return next_pos_; }
 private:
     bool moe_block(const Layer & L, const DeviceBuffer & xnb, DeviceBuffer & out,
