@@ -162,8 +162,8 @@ Qwen2.5-1.5B: the manager evicts a 64-token block with a 576-token resident
 tail, prefetches and rebuilds it; the query logits before and after are
 bit-identical (max_rel=0) and the position does not move. The benchmark's
 in-window partial case is 2.515 s vs 20.461 s assembly on the same 1536-token
-corpus (an earlier 13.4 s figure was a cold first recompute, not steady
-state). `tests/test_kv_neuroware.py::test_partial_recompute_preserves_kv`
+corpus (an earlier run reported 13.4 s; the 2.515 s figure is the
+steady-state run). `tests/test_kv_neuroware.py::test_partial_recompute_preserves_kv`
 covers it in the suite; all 34 RCE tests and the C++ suite pass.
 
 Caveat: the GL shim backend is not deterministic across separate engine
