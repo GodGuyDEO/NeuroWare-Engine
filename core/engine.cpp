@@ -1064,17 +1064,38 @@ struct GlLib {
     //            context must exist before this runs.
     //   Linux:   the entry points are exported directly by libGL.
     // Entry points both paths need. A failure here is fatal for either.
-    bool load_base_symbols() {
+    // Resolve through the current context: dlsym when libGL exports the symbol,
+    // otherwise the context's own loader (eglGetProcAddress / wglGetProcAddress).
+    // GL 3.x entry points are not guaranteed to be exported by libGL on older
+    // drivers, and that is exactly the failure class that keeps a 3.3-only card
+    // from starting.
+    void *gl_proc(const char *name) {
 #ifdef _WIN32
+        if (wglGetProcAddress_) {
+            void *p = reinterpret_cast<void *>(wglGetProcAddress_(name));
+            if (p) { return p; }
+        }
+        return reinterpret_cast<void *>(GetProcAddress(gl, name));
+#else
+        if (getenv("NW_GL_EGL_PROC")) {
+            // Diagnostic: force the context loader for every symbol, bypassing
+            // libGL exports. Use it to tell "libGL does not export this GL 3.x
+            // entry point" from "the driver does not implement it".
+            if (eglGetProcAddress) { return eglGetProcAddress(name); }
+            return nullptr;
+        }
+        void *p = dlsym(gl, name);
+        if (p) { return p; }
+        if (eglGetProcAddress) { return eglGetProcAddress(name); }
+        return nullptr;
+#endif
+    }
+
+    bool load_base_symbols() {
 #define SB(dst, sym) do { \
-        const char * _p = wglGetProcAddress_(sym); \
-        dst = reinterpret_cast<decltype(dst)>(const_cast<char *>(_p)); \
-        if (!dst) { dst = reinterpret_cast<decltype(dst)>(GetProcAddress(gl, sym)); } \
+        dst = reinterpret_cast<decltype(dst)>(gl_proc(sym)); \
         if (!dst) { return false; } \
     } while (0)
-#else
-#define SB(dst, sym) do { dst = reinterpret_cast<decltype(dst)>(dlsym(gl, sym)); if (!dst) { return false; } } while (0)
-#endif
         SB(glGetError, "glGetError");
         SB(glGetIntegerv, "glGetIntegerv");
         SB(glGetString, "glGetString");
@@ -1106,16 +1127,7 @@ struct GlLib {
 
     // Compute path only: SSBO dispatch and its barrier are GL 4.2/4.3.
     bool load_compute_symbols() {
-#ifdef _WIN32
-#define SC(dst, sym) do { \
-        const char * _p = wglGetProcAddress_(sym); \
-        dst = reinterpret_cast<decltype(dst)>(const_cast<char *>(_p)); \
-        if (!dst) { dst = reinterpret_cast<decltype(dst)>(GetProcAddress(gl, sym)); } \
-        if (!dst) { return false; } \
-    } while (0)
-#else
-#define SC(dst, sym) do { dst = reinterpret_cast<decltype(dst)>(dlsym(gl, sym)); if (!dst) { return false; } } while (0)
-#endif
+#define SC(dst, sym) do { dst = reinterpret_cast<decltype(dst)>(gl_proc(sym)); if (!dst) { return false; } } while (0)
         SC(glBindBufferBase, "glBindBufferBase");
         SC(glDispatchCompute, "glDispatchCompute");
         SC(glGetIntegeri_v, "glGetIntegeri_v");
@@ -1148,16 +1160,7 @@ struct GlLib {
     // Texture path only: textures, FBOs and the fixed-function draw path. All
     // of it is GL 3.0 or older, so a 3.3 context has all of it.
     bool load_texture_symbols() {
-#ifdef _WIN32
-#define ST(dst, sym) do { \
-        const char * _p = wglGetProcAddress_(sym); \
-        dst = reinterpret_cast<decltype(dst)>(const_cast<char *>(_p)); \
-        if (!dst) { dst = reinterpret_cast<decltype(dst)>(GetProcAddress(gl, sym)); } \
-        if (!dst) { return false; } \
-    } while (0)
-#else
-#define ST(dst, sym) do { dst = reinterpret_cast<decltype(dst)>(dlsym(gl, sym)); if (!dst) { return false; } } while (0)
-#endif
+#define ST(dst, sym) do { dst = reinterpret_cast<decltype(dst)>(gl_proc(sym)); if (!dst) { return false; } } while (0)
         ST(glGenTextures, "glGenTextures");
         ST(glDeleteTextures, "glDeleteTextures");
         ST(glBindTexture, "glBindTexture");
@@ -2715,10 +2718,18 @@ struct GlDevice final : Device {
         }
         // Texture path: the only route on silicon without compute shaders, and
         // the fallback when a 4.3+ context cannot build the compute shaders.
-        if (!gl.load(err, 3, 3, true)) {
-            gl.unload();
-            err += " [no GL 3.3 context: " + last + "]";
-            return false;
+        // Ask for a hardware 3.3 context first: the default display on a
+        // hybrid or headless box is often llvmpipe, and allowing software
+        // here would silently replace the hardware context the ladder just
+        // proved with a CPU rasteriser. Only fall back to software when no
+        // hardware device grants 3.3 at all.
+        if (!gl.load(err, 3, 3, false)) {
+            const std::string hard = err;
+            if (!gl.load(err, 3, 3, true)) {
+                err = "no GL 3.3 context (hardware: " + hard + "; software: " + err + ")";
+                gl.unload();
+                return false;
+            }
         }
         if (!init_texture(err)) { gl.unload(); return false; }
         path = Path::Texture;
