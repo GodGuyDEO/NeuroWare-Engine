@@ -116,3 +116,32 @@ arch port (shortconv causal conv l_cache 7 + attention blocks with head_dim
 
 Not a tokenizer failure; the model load is. Next: implement the LFM3 hybrid
 arch, or test qwen2.5-1.5B on the Fermi as a supported larger-model data point.
+
+## 2026-12-09 — LFM3 hybrid forward works; root cause was the transposed shortconv kernel
+
+Implemented the LFM3 hybrid loader/forward (`load_lfm3`/`run_range_lfm3`,
+uncommitted) and fixed the last blocker: `shortconv.conv.weight` is stored in
+the GGUF as `[K][hidden]` (ne0=7, ne1=2048; memory = hidden rows of K), but
+the loader treated `dims[0]` as the row count and built a `[7][2048]` host
+kernel — a transpose of the depthwise weights. 13 of 24 blocks are conv, so
+the model emitted plausible but degenerate text. The loader now builds
+`[hidden][K]` (`conv_layout=0`, `conv_k=K`) from `ne1` rows of `ne0`.
+
+Evidence:
+- Fixed engine logits on `124894 597 5205 302 3980 355` vs the HF
+  `LiquidAI/LFM3-1.7B-Base` loaded with the same GGUF tensors: cos 0.966 on
+  the common 127999 logits, same argmax (4741) and top-5 tokens; generation
+  is coherent ("Paris, and it is known for the Eiffel Tower...", and "Once
+  upon a time" -> a village story) on CPU and GL (GL ~26 tok/s).
+- `nw-test-forward` now takes token ids from argv (it hardcoded
+  {400,1200,9000} and ignored them — that fake "constant embedding" was a
+  test artifact). Token 1 vs 100000 now give different logits (argmax 24 vs
+  22), CPU/GL agree to ~1e-6.
+- Q6_K dequant was NOT the bug: engine `dequant_one` matches the ggml
+  reference exactly (0 mismatches); the earlier norm 1e14 / cos 0.0084
+  readings were test-harness artifacts (hardcoded tokens, buggy numpy
+  indexing). Do not re-litigate the Q6_K path without the harness fixed.
+- `nw-test-core` ALL OK; qwen2.5-0.5b control unchanged.
+
+Working tree: `core/forward.cpp` (conv load), `core/test_forward.cpp`
+(token args) modified, uncommitted.
