@@ -36,6 +36,9 @@ private:
     std::map<std::pair<std::string, std::string>, int> rank_;   // merge pair -> priority
     std::map<std::string, int> id_of_;                          // piece -> id
     bool spm_ = false;                                          // SentencePiece-style vocab
+    bool add_bos_ = false;                                      // LFM2: prepend bos_token_id
+    int bos_id_ = -1;
+    bool ignore_merges_ = false;                                // LFM2: whole-word pieces skip merges
 };
 
 // ---- sampling -------------------------------------------------------------

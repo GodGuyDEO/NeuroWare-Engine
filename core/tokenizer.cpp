@@ -118,7 +118,7 @@ std::vector<uint32_t> utf8_cpts(const std::string & s) {
 //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|
 //   <space>?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 // The hand-written form is used deliberately: std::regex has no \p{L}.
-std::vector<size_t> qwen2_split(const std::vector<uint32_t> & cpt) {
+std::vector<size_t> qwen2_split(const std::vector<uint32_t> & cpt, int num_max = 1) {
     std::vector<size_t> chunks;
     const size_t n = cpt.size();
     const uint32_t OOR = 0xFFFFFFFFu;                 // outside this chunk
@@ -156,8 +156,12 @@ std::vector<size_t> qwen2_split(const std::vector<uint32_t> & cpt) {
             }
         }
 
-        // \p{N}
-        if (nm(pos)) { add(pos + 1); pos += 1; continue; }
+        // \p{N}{1,num_max}: Qwen2 groups one digit; Llama-3/LFM2 group up to three.
+        if (nm(pos)) {
+            size_t e = pos;
+            while (e < n && e - pos < size_t(num_max) && nm(e)) { e++; }
+            add(e); pos = e; continue;
+        }
 
         // <space>?[^\s\p{L}\p{N}]+[\r\n]*
         {
@@ -187,11 +191,21 @@ std::vector<size_t> qwen2_split(const std::vector<uint32_t> & cpt) {
     return chunks;
 }
 
+// LLAMA3/LFM2 system regex: the llama.cpp Llama-3 pattern. It is the same
+// GPT-2 family above, except \p{N}{1,3} groups digits 1..3.
+std::vector<size_t> llama3_split(const std::vector<uint32_t> & cpt) {
+    return qwen2_split(cpt, 3);
+}
+
 // Byte-level BPE over one pretokenized chunk, merging the lowest-ranked pair.
 void bpe_chunk(const std::string & piece, const std::map<std::string, int> & id_of,
                const std::map<std::pair<std::string, std::string>, int> & rank,
-               std::vector<int> & out) {
+               bool ignore_merges, std::vector<int> & out) {
     static const ByteMap & bm = byte_map();
+    if (ignore_merges) {
+        auto whole = id_of.find(piece);
+        if (whole != id_of.end()) { out.push_back(whole->second); return; }
+    }
     std::vector<std::string> parts;
     parts.reserve(piece.size());
     for (unsigned char b : piece) { parts.push_back(bm.u8[b]); }
@@ -221,12 +235,20 @@ bool Tokenizer::load(const Gguf & g, std::string & err) {
     pre = g.tok_pre;
     if (tokens.empty()) { err = "GGUF carries no tokenizer.ggml.tokens"; ok = false; return false; }
     if (pre.empty()) { err = "GGUF carries no tokenizer.ggml.pre"; ok = false; return false; }
+    // LFM2 uses the Llama-3 pretokenizer, with merges disabled for whole-word
+    // pieces and a BOS token prepended (llama.cpp maps "lfm2" to LLAMA3 with
+    // ignore_merges/add_bos set).
+    ignore_merges_ = (pre == "lfm2");
+    add_bos_ = (pre == "lfm2");
+    if (add_bos_) {
+        uint32_t bos = 0;
+        bos_id_ = g.meta_u32("tokenizer.ggml.bos_token_id", &bos) ? int(bos) : -1;
+    }
     // These llama.cpp pretokenizers all use the GPT-2 Unicode-regex family
     // implemented by qwen2_split: qwen2/qwen35 (Qwen), smollm (SmolLM2), and
-    // the generic `default` (llama-class BPE). lfm2 is a distinct scheme and
-    // remains unsupported until it is ported.
-    if (pre != "qwen2" && pre != "qwen35" && pre != "smollm" && pre != "default") {
-        err = "unsupported pretokenizer '" + pre + "' (implemented: qwen2, qwen35, smollm, default)";
+    // the generic `default` (llama-class BPE). lfm2 uses the Llama-3 pattern.
+    if (pre != "qwen2" && pre != "qwen35" && pre != "smollm" && pre != "default" && pre != "lfm2") {
+        err = "unsupported pretokenizer '" + pre + "' (implemented: qwen2, qwen35, smollm, default, lfm2)";
         ok = false;
         return false;
     }
@@ -300,13 +322,15 @@ std::vector<int> Tokenizer::encode(const std::string & text) const {
         return out;
     }
     const std::vector<uint32_t> cpt = utf8_cpts(text);
+    const auto chunks = (pre == "lfm2") ? llama3_split(cpt) : qwen2_split(cpt);
     size_t start = 0;
-    for (const size_t sz : qwen2_split(cpt)) {
+    for (const size_t sz : chunks) {
         std::string piece;
         for (size_t k = start; k < start + sz && k < cpt.size(); k++) { piece += cpt_to_utf8(cpt[k]); }
-        bpe_chunk(piece, id_of_, rank_, out);
+        bpe_chunk(piece, id_of_, rank_, ignore_merges_, out);
         start += sz;
     }
+    if (add_bos_ && bos_id_ >= 0) { out.insert(out.begin(), bos_id_); }
     return out;
 }
 

@@ -27,6 +27,20 @@ int main(int argc, char ** argv) {
     Tokenizer tok;
     if (!tok.load(g, err)) { printf("tokenizer load failed: %s\n", err.c_str()); return 2; }
     printf("vocab=%d pretokenizer=%s\n", tok.n_vocab(), tok.pretokenizer());
+
+    // Diagnostic: print the ids for a text and exit.
+    std::string text;
+    for (int i = 2; i < argc; i++) {
+        if (std::string(argv[i]) == "--text" && i + 1 < argc) { text = argv[++i]; }
+    }
+    if (!text.empty()) {
+        const auto ids = tok.encode(text);
+        printf("ids:");
+        for (int id : ids) { printf(" %d", id); }
+        printf("\ndecode: %s\n", tok.decode(ids).c_str());
+        return 0;
+    }
+
     check(tok.n_vocab() == int(g.tok_tokens.size()), "vocab size matches tokens array");
     check(std::string(tok.pretokenizer() ?: "") == "qwen2", "qwen2 pretokenizer selected");
 
