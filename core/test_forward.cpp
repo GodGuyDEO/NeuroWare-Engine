@@ -1,12 +1,13 @@
 // Phase-1 forward device-agreement: run the same tokens through CpuDevice and
 // GlDevice and compare the final logits. Validates that the GL path composes the
-// ops into a correct forward. (Matching llama.cpp's exact logits — RoPE convention
-// etc. — is the next, oracle-based validation step.)
+// ops into a correct forward. For model-level correctness, compare the logits
+// against a reference implementation (token ids are passed as argv[2..]).
 #include "forward.h"
 
 #include <algorithm>
-#include <cmath>
+#include <cstdlib>
 #include <cstdio>
+#include <cmath>
 #include <vector>
 
 static double max_rel(const std::vector<float> & a, const std::vector<float> & b) {
@@ -33,7 +34,13 @@ int main(int argc, char ** argv) {
     if (!g.load(argv[1], err)) { fprintf(stderr, "gguf load: %s\n", err.c_str()); return 2; }
     printf("model arch=%s layers=%llu\n", g.arch.c_str(), (unsigned long long)g.block_count);
 
-    const std::vector<int> tokens = {400, 1200, 9000};
+    std::vector<int> tokens;
+    if (argc > 2) {
+        for (int i = 2; i < argc; i++) tokens.push_back(atoi(argv[i]));
+    } else {
+        tokens = {400, 1200, 9000};
+    }
+    if (tokens.empty()) { fprintf(stderr, "no tokens\n"); return 2; }
 
     auto cpu = nw::make_cpu_device();
     nw::Forward fcpu(*cpu, g);

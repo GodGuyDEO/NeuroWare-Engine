@@ -55,6 +55,9 @@ bool Forward::load(int mp, std::string & err) {
     block_size_ = std::getenv("NW_KV_BLOCK") ? std::atoi(std::getenv("NW_KV_BLOCK")) : 64;
     if (block_size_ <= 0) block_size_ = 64;
     const std::string a = gguf.arch;
+    if (a == "lfm3" || gguf.find("blk.0.shortconv.conv.weight")) {
+        return load_lfm3(mp, err);
+    }
     uint32_t v = 0;
     if (!gguf.meta_u32(a + ".embedding_length", &v)) { err = "missing embedding_length"; return false; }
     n_embd = int(v);
@@ -275,6 +278,163 @@ bool Forward::load(int mp, std::string & err) {
     return true;
 }
 
+// LFM3 loader: hybrid shortconv (conv-only) and gated attention blocks.
+// Layout notes: the GGUF linear tensors are [in, out] and the pack stores
+// [out][in], so the usual load_w convention holds. The shortconv kernel is
+// kept dequantized on the host (it is a causal depthwise conv1d, run per
+// token against a (K-1)*hidden ring state) rather than as a device op.
+bool Forward::load_lfm3(int mp, std::string & err) {
+    max_pos = mp;
+    lfm3 = true;
+    const std::string a = "lfm3";
+    uint32_t v = 0;
+    if (!gguf.meta_u32(a + ".embedding_length", &v)) { err = "missing lfm3.embedding_length"; return false; }
+    n_embd = int(v);
+    if (!gguf.meta_u32(a + ".attention.head_count", &v)) { err = "missing lfm3.attention.head_count"; return false; }
+    n_head = int(v);
+    if (!gguf.meta_u32(a + ".feed_forward_length", &v)) { err = "missing lfm3.feed_forward_length"; return false; }
+    n_ffn = int(v);
+    n_layer = int(gguf.block_count);
+    const TensorInfo * tq = gguf.find("blk.2.attn_q.weight");
+    if (!tq) { err = "missing blk.2.attn_q.weight (LFM3 attention block)"; return false; }
+    head_dim = int(tq->dims[1]) / n_head;
+    const TensorInfo * tk = gguf.find("blk.2.attn_k.weight");
+    if (tk) {
+        n_kv_head = int(tk->dims[1]) / head_dim;
+    } else {
+        if (!gguf.meta_u32(a + ".attention.head_count_kv", &v)) { err = "missing head_count_kv"; return false; }
+        n_kv_head = int(v);
+    }
+    if (!gguf.meta_f32(a + ".attention.layer_norm_rms_epsilon", &rms_eps)) rms_eps = 1e-5f;
+    gguf.meta_f32(a + ".rope.freq_base", &rope_base);
+    gguf.meta_f32(a + ".rope.freq_base_swa", &rope_base_swa);
+    if (rope_base_swa == 0.0f) rope_base_swa = 10000.0f;
+
+    auto load_w = [&](const std::string & name) -> std::unique_ptr<WeightMatrix> {
+        const TensorInfo * t = gguf.find(name);
+        if (!t) { err = "missing tensor " + name; return nullptr; }
+        auto w = dev.pack_weights(t->type, gguf.data(*t), int(t->dims[0]), int(t->dims[1]), err);
+        if (!w) return nullptr;
+        if (!dev.set_resident(*w, 0, w->N, err)) return nullptr;
+        return w;
+    };
+    auto load_vec = [&](const std::string & name) -> std::unique_ptr<DeviceBuffer> {
+        const TensorInfo * t = gguf.find(name);
+        if (!t) { err = "missing tensor " + name; return nullptr; }
+        auto b = dev.alloc(size_t(t->dims[0]) * 4);
+        if (!b) { err = "alloc " + name; return nullptr; }
+        dev.set(*b, gguf.data(*t), 0, size_t(t->dims[0]) * 4);
+        return b;
+    };
+
+    token_embd = load_w("token_embd.weight");
+    if (!token_embd) return false;
+    n_vocab = token_embd->N;
+    output_w = gguf.find("output.weight") ? load_w("output.weight") : nullptr;
+    tied_output_ = (output_w == nullptr);
+    output_norm = load_vec("output_norm.weight");
+    if (!output_norm) { err = "missing output_norm.weight"; return false; }
+    embedding_norm = gguf.find("embedding_norm.weight") ? load_vec("embedding_norm.weight") : nullptr;
+
+    layers.resize(size_t(n_layer));
+    for (int i = 0; i < n_layer; i++) {
+        const std::string p = "blk." + std::to_string(i) + ".";
+        Layer & L = layers[size_t(i)];
+        L.attn_norm = load_vec(p + "attn_norm.weight");
+        L.ffn_norm = load_vec(p + "ffn_norm.weight");
+        L.post_attn_norm = load_vec(p + "post_attention_norm.weight");
+        L.post_ffn_norm = load_vec(p + "post_ffw_norm.weight");
+        L.ffn_gate = load_w(p + "ffn_gate.weight");
+        L.ffn_up = load_w(p + "ffn_up.weight");
+        L.ffn_down = load_w(p + "ffn_down.weight");
+        const bool is_conv = !gguf.find(p + "attn_q.weight") && gguf.find(p + "shortconv.conv.weight");
+        if (is_conv) {
+            L.layer_type = 0;
+            L.conv_in_proj = load_w(p + "shortconv.in_proj.weight");
+            L.conv_out_proj = load_w(p + "shortconv.out_proj.weight");
+            const TensorInfo * tc = gguf.find(p + "shortconv.conv.weight");
+            if (!tc) { err = "missing shortconv.conv.weight in " + p; return false; }
+            // The GGUF stores the depthwise kernel as [K][hidden] (ne0=K, ne1=hidden),
+            // i.e. hidden rows of K contiguous weights. Keep the host kernel as
+            // [hidden][K] so channel h's kernel is contiguous, as the conv loop expects.
+            const int K = int(tc->dims[0]);
+            const int hidden = int(tc->dims[1]);
+            if (hidden != n_embd) { err = "unexpected shortconv conv width in " + p; return false; }
+            L.conv_k = K;
+            L.conv_layout = 0;            // [hidden][K]
+            const size_t rb = row_bytes(tc->type, K);
+            L.conv_host.resize(size_t(hidden) * K);
+            const uint8_t * base = gguf.data(*tc);
+            for (int h = 0; h < hidden; h++) {
+                const uint8_t * row = base + size_t(h) * rb;
+                for (int j = 0; j < K; j++) L.conv_host[size_t(h) * K + j] = dequant_element(row, j, tc->type);
+            }
+            L.conv_state.assign(size_t(L.conv_k - 1) * n_embd, 0.0f);
+            if (!L.conv_in_proj || !L.conv_out_proj) { err = "missing shortconv projections in " + p; return false; }
+        } else {
+            L.layer_type = (i % 4 == 2) ? 1 : 2;
+            L.attn_q = load_w(p + "attn_q.weight");
+            L.attn_k = load_w(p + "attn_k.weight");
+            L.attn_v = load_w(p + "attn_v.weight");
+            L.attn_output = load_w(p + "attn_output.weight");
+            L.q_norm = load_vec(p + "attn_q_norm.weight");
+            L.k_norm = load_vec(p + "attn_k_norm.weight");
+            L.attn_gate = load_w(p + "attn_gate.weight");
+            if (!L.attn_q || !L.attn_k || !L.attn_v || !L.attn_output ||
+                !L.q_norm || !L.k_norm || !L.attn_gate) { err = "missing attention tensors in " + p; return false; }
+            L.rope_theta = (L.layer_type == 1) ? rope_base : rope_base_swa;
+            L.rope_dim = (L.layer_type == 1) ? head_dim / 2 : head_dim;
+        }
+        if (!L.attn_norm || !L.ffn_norm || !L.post_attn_norm || !L.post_ffn_norm ||
+            !L.ffn_gate || !L.ffn_up || !L.ffn_down) { err = "missing norms/FFN tensors in " + p; return false; }
+        const int win = (L.layer_type == 2) ? 256 : 0;
+        L.resident_tokens = win;
+        L.kv_dim = n_kv_head * head_dim;
+        const size_t kv_b = size_t(L.kv_dim) * 4;
+        const int slab_len = (win > 0) ? win : max_pos;
+        const size_t win_b = size_t(slab_len) * kv_b;
+        L.k_slab = dev.alloc(win_b);
+        L.v_slab = dev.alloc(win_b);
+        L.shift_k = dev.alloc(win_b);
+        L.shift_v = dev.alloc(win_b);
+        L.host_k = dev.alloc(size_t(max_pos) * kv_b);
+        L.host_v = dev.alloc(size_t(max_pos) * kv_b);
+        if (!L.k_slab || !L.v_slab || !L.shift_k || !L.shift_v || !L.host_k || !L.host_v) {
+            err = "KV tier slab allocation failed (lfm3)";
+            return false;
+        }
+        L.block_mode = false;
+        L.block_size = 0;
+        L.kvt_reset();
+        L.dev = &dev;
+    }
+
+    scr.xb = dev.alloc(size_t(n_embd) * 4);
+    scr.xnb = dev.alloc(size_t(n_embd) * 4);
+    scr.qb = dev.alloc(size_t(n_head) * size_t(head_dim) * 4);
+    scr.kb = dev.alloc(size_t(n_kv_head) * size_t(head_dim) * 4);
+    scr.vb = dev.alloc(size_t(n_kv_head) * size_t(head_dim) * 4);
+    scr.attn_out = dev.alloc(size_t(n_head) * size_t(head_dim) * 4);
+    scr.gate = dev.alloc(size_t(n_ffn) * 4);
+    scr.up = dev.alloc(size_t(n_ffn) * 4);
+    scr.gate_s = dev.alloc(size_t(n_ffn) * 4);
+    scr.mlp_mid = dev.alloc(size_t(n_ffn) * 4);
+    scr.down = dev.alloc(size_t(n_embd) * 4);
+    scr.moe_out = dev.alloc(size_t(n_embd) * 4);
+    scr.smh_b = dev.alloc(size_t(n_head) * size_t(max_pos) * 4);
+    scr.pmh_b = dev.alloc(size_t(n_head) * size_t(max_pos) * 4);
+    scr.logits_b = dev.alloc(size_t(n_vocab) * 4);
+    scr.sub_norm = dev.alloc(size_t(n_embd) * 4);
+    scr.gate_vec = dev.alloc(size_t(n_head) * 4);
+    scr.cx = dev.alloc(size_t(3 * n_embd) * 4);
+    scr.cy = dev.alloc(size_t(n_embd) * 4);
+    if (!scr.ok() || !scr.sub_norm || !scr.gate_vec || !scr.cx || !scr.cy) {
+        err = "scratch alloc failed (lfm3)";
+        return false;
+    }
+    return true;
+}
+
 bool Forward::moe_block(const Layer & L, const DeviceBuffer & xnb, DeviceBuffer & out,
                         DeviceBuffer & router, DeviceBuffer & gate, DeviceBuffer & up,
                         DeviceBuffer & gate_s, DeviceBuffer & mid, DeviceBuffer & down,
@@ -390,6 +550,7 @@ bool Forward::run_range(const std::vector<int> & tokens, int start_pos,
     if (start_pos < 0 || start_pos + int(tokens.size()) > max_pos) {
         err = "sequence runs past max_pos"; return false;
     }
+    if (lfm3) return run_range_lfm3(tokens, start_pos, logits, err, record);
     if (record) tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
     const int kv_dim = n_kv_head * head_dim;
     const int heads_per_kv = n_head / n_kv_head;
@@ -635,6 +796,143 @@ bool Forward::run_range(const std::vector<int> & tokens, int start_pos,
     return true;
 }
 
+// LFM3 forward: one token at a time (the shortconv recurrence is sequential),
+// hybrid shortconv / gated-attention blocks, sandwich norms, per-layer RoPE.
+bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
+                             std::vector<float> * logits, std::string & err, bool record) {
+    if (record) tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
+    const int kv_dim = n_kv_head * head_dim;
+    const int heads_per_kv = n_head / n_kv_head;
+    const float scale = 1.0f / std::sqrt(float(head_dim));
+    const size_t ne = size_t(n_embd);
+    DeviceBuffer * xb = scr.xb.get();
+    DeviceBuffer * xnb = scr.xnb.get();
+    DeviceBuffer * qb = scr.qb.get();
+    DeviceBuffer * kb = scr.kb.get();
+    DeviceBuffer * vb = scr.vb.get();
+    DeviceBuffer * attn_out = scr.attn_out.get();
+    DeviceBuffer * gate = scr.gate.get();
+    DeviceBuffer * up = scr.up.get();
+    DeviceBuffer * mlp_mid = scr.mlp_mid.get();
+    DeviceBuffer * down = scr.down.get();
+    DeviceBuffer * smh_b = scr.smh_b.get();
+    DeviceBuffer * pmh_b = scr.pmh_b.get();
+    DeviceBuffer * logits_b = scr.logits_b.get();
+    DeviceBuffer * sub_norm = scr.sub_norm.get();
+    DeviceBuffer * gate_vec = scr.gate_vec.get();
+    DeviceBuffer * cx = scr.cx.get();
+    DeviceBuffer * cy = scr.cy.get();
+    const size_t emb_row = row_bytes(token_embd->type, token_embd->K);
+    std::vector<float> cxh(size_t(3) * n_embd);
+    std::vector<float> cyh(ne);
+    std::vector<float> aoh(size_t(n_head) * head_dim);
+    std::vector<float> gvec(static_cast<size_t>(n_head));
+    // per-layer hidden-state dump (NW_DUMP_HID=1): residual stream after embedding
+    // and after every layer, for the last token only. 25 * n_embd floats, matching
+    // HF output_hidden_states ([emb] + one per layer).
+    std::vector<float> hid_all;
+    const bool dump_hid = getenv("NW_DUMP_HID") != nullptr;
+    auto dump_layer = [&]() { if (dump_hid) { std::vector<float> hb(ne); dev.get(*xb, hb.data(), 0, ne); hid_all.insert(hid_all.end(), hb.begin(), hb.end()); } };
+    for (size_t i = 0; i < tokens.size(); i++) {
+        const int pos = start_pos + int(i);
+        const int tok = tokens[i];
+        if (tok < 0 || tok >= n_vocab) { err = "token out of range"; return false; }
+        // embed into xnb, apply the embedding norm into xb (the stream)
+        {
+            const uint8_t * row = token_embd->native + size_t(tok) * emb_row;
+            std::vector<float> e(ne);
+            for (int d = 0; d < n_embd; d++) e[size_t(d)] = dequant_element(row, d, token_embd->type);
+            if (embedding_norm) {
+                dev.set(*xnb, e.data(), 0, xnb->size);
+                dev.rmsnorm(*xnb, *embedding_norm, *xb, n_embd, rms_eps);
+            } else {
+                dev.set(*xb, e.data(), 0, xb->size);
+            }
+            if (dump_hid && i == (int)tokens.size() - 1) dump_layer();
+        }
+        for (int li = 0; li < n_layer; li++) {
+            Layer & L = layers[size_t(li)];
+            if (L.layer_type == 0) {
+                // shortconv: operator norm -> in_proj -> host causal conv over the
+                // (K-1) ring state -> C*out -> out_proj -> post norm -> residual
+                dev.rmsnorm(*xb, *L.attn_norm, *xnb, n_embd, rms_eps);
+                dev.gemv_all(*L.conv_in_proj, *xnb, *cx);
+                dev.get(*cx, cxh.data(), 0, cx->size);
+                const int K = L.conv_k;
+                const int hidden = n_embd;
+                for (int h = 0; h < hidden; h++) {
+                    const float b = cxh[size_t(h)];
+                    const float c = cxh[size_t(hidden + h)];
+                    const float x = cxh[size_t(2 * hidden + h)];
+                    const float gated = b * x;
+                    float acc = 0.0f;
+                    float * s = &L.conv_state[size_t(h) * (K - 1)];
+                    for (int j = 0; j < K; j++) {
+                        const float xj = (j < K - 1) ? s[j] : gated;
+                        const float wk = (L.conv_layout == 0)
+                            ? L.conv_host[size_t(h) * K + j]
+                            : L.conv_host[size_t(j) * hidden + h];
+                        acc += wk * xj;
+                    }
+                    cyh[size_t(h)] = c * acc;
+                    for (int j = 0; j < K - 2; j++) s[j] = s[j + 1];
+                    s[K - 2] = gated;
+                }
+                dev.set(*cy, cyh.data(), 0, cy->size);
+                dev.gemv_all(*L.conv_out_proj, *cy, *down);
+                dev.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
+                dev.add(*xb, *sub_norm, *xb, n_embd);
+            } else {
+                // gated attention: norm -> qkv -> QK norm -> per-layer RoPE -> KV
+                // -> attention -> per-head sigmoid gate -> o_proj -> post norm -> residual
+                dev.rmsnorm(*xb, *L.attn_norm, *xnb, n_embd, rms_eps);
+                dev.gemv_all(*L.attn_q, *xnb, *qb);
+                dev.gemv_all(*L.attn_k, *xnb, *kb);
+                dev.gemv_all(*L.attn_v, *xnb, *vb);
+                qk_norm(*qb, *L.q_norm, n_head, head_dim, rms_eps);
+                qk_norm(*kb, *L.k_norm, n_kv_head, head_dim, rms_eps);
+                dev.rope(*qb, n_head, L.rope_dim, pos, L.rope_theta);
+                dev.rope(*kb, n_kv_head, L.rope_dim, pos, L.rope_theta);
+                L.kvt_advance(*kb, *vb);
+                const int n_kv = L.kvt_valid();
+                dev.attn_scores_mh(*qb, *L.k_slab, *smh_b, n_head, heads_per_kv, head_dim, n_kv, L.kv_dim, scale);
+                dev.softmax_rows(*smh_b, *pmh_b, n_head, n_kv);
+                dev.attn_vsum_mh(*pmh_b, *L.v_slab, *attn_out, n_head, heads_per_kv, head_dim, n_kv, L.kv_dim);
+                // per-head sigmoid gate from the normed input, applied before o_proj
+                dev.gemv_all(*L.attn_gate, *xnb, *gate_vec);
+                dev.get(*attn_out, aoh.data(), 0, attn_out->size);
+                dev.get(*gate_vec, gvec.data(), 0, gate_vec->size);
+                for (int h = 0; h < n_head; h++) {
+                    const float g = 1.0f / (1.0f + std::exp(-gvec[size_t(h)]));
+                    for (int d = 0; d < head_dim; d++) aoh[size_t(h) * head_dim + d] *= g;
+                }
+                dev.set(*attn_out, aoh.data(), 0, attn_out->size);
+                dev.gemv_all(*L.attn_output, *attn_out, *down);
+                dev.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
+                dev.add(*xb, *sub_norm, *xb, n_embd);
+            }
+            // FFN (dense, both block types), post-FFN norm + residual
+            dev.rmsnorm(*xb, *L.ffn_norm, *xnb, n_embd, rms_eps);
+            dev.gemv_all(*L.ffn_gate, *xnb, *gate);
+            dev.gemv_all(*L.ffn_up, *xnb, *up);
+            dev.silu_mul(*gate, *up, *mlp_mid, n_ffn);
+            dev.gemv_all(*L.ffn_down, *mlp_mid, *down);
+            dev.rmsnorm(*down, *L.post_ffn_norm, *sub_norm, n_embd, rms_eps);
+            dev.add(*xb, *sub_norm, *xb, n_embd);
+            if (dump_hid && i == (int)tokens.size() - 1) dump_layer();
+        }
+        if (dump_hid) { const char *hp = getenv("NW_DUMP_HID_FILE") ? getenv("NW_DUMP_HID_FILE") : "/tmp/engine_hid.bin"; FILE *o = fopen(hp, "wb"); if (o) { fwrite(hid_all.data(), sizeof(float), hid_all.size(), o); fclose(o); } }
+        if (i + 1 == tokens.size() && logits) {
+            dev.rmsnorm(*xb, *output_norm, *xnb, n_embd, rms_eps);
+            const WeightMatrix & out_w = tied_output_ ? *token_embd : *output_w;
+            dev.gemv_all(out_w, *xnb, *logits_b);
+            logits->resize(size_t(n_vocab));
+            dev.get(*logits_b, logits->data(), 0, logits_b->size);
+        }
+    }
+    return true;
+}
+
 // Batch path: unchanged behaviour, now expressed as one range from slot 0.
 bool Forward::forward(const std::vector<int> & tokens,
                       std::vector<float> & logits, std::string & err) {
@@ -662,6 +960,7 @@ void Forward::reset() {
     tokens_.clear();
     for (auto & L : layers) {
         L.kvt_reset();
+        L.conv_reset();
     }
 }
 
@@ -675,6 +974,7 @@ bool Forward::recompute_block(int start, std::string & err) {
     if (start < 0 || start >= next_pos_) { err = "block start out of range"; return false; }
     const int target_end = std::min(start + block_size_, next_pos_);
     for (auto & L : layers) L.kvt_reset();
+    for (auto & L : layers) L.conv_reset();
     next_pos_ = 0;
     std::vector<int> prefix(tokens_.begin(), tokens_.begin() + target_end);
     if (!run_range(prefix, 0, nullptr, err, false)) return false;

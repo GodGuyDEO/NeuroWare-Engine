@@ -52,6 +52,17 @@ struct Layer {
     std::unique_ptr<WeightMatrix> ffn_up_shexp;
     std::unique_ptr<WeightMatrix> ffn_down_shexp;
     std::unique_ptr<DeviceBuffer>  ffn_gate_inp_shexp; // F32 [n_embd]
+    // --- LFM3 hybrid: shortconv blocks + gated attention blocks ---
+    int layer_type = 0;          // 0 shortconv, 1 full attention, 2 sliding attention
+    float rope_theta = 0.0f;     // per-layer RoPE theta (full vs sliding)
+    int rope_dim = 0;            // per-layer rope length (partial for full attention)
+    std::unique_ptr<DeviceBuffer> post_attn_norm, post_ffn_norm;  // sandwich norms
+    std::unique_ptr<WeightMatrix> conv_in_proj, conv_out_proj, attn_gate;
+    std::vector<float> conv_host;   // dequantized shortconv kernel, tensor layout
+    std::vector<float> conv_state;  // (conv_k-1)*hidden, per-channel time
+    int conv_k = 0;
+    int conv_layout = 0;            // 0: [hidden][K], 1: [K][hidden]
+    void conv_reset() { std::fill(conv_state.begin(), conv_state.end(), 0.0f); }
     bool moe = false;                                  // routed experts present
     int resident_tokens = 0;           // window size in positions; 0 = full ctx
     int base = 0;                      // oldest position in the slab (FIFO mode)
@@ -352,11 +363,15 @@ struct Forward {
     std::unique_ptr<DeviceBuffer> output_norm;
     bool tied_output_ = false;
     bool qk_norm_ = false;
+    bool lfm3 = false;                       // hybrid shortconv/gated-attention arch
+    std::unique_ptr<DeviceBuffer> embedding_norm;
+    float rope_base_swa = 0.0f;              // sliding-window rope theta
     bool has_shared_expert_ = true;
     struct Scratch {
         std::unique_ptr<DeviceBuffer> xb, xnb, qb, kb, vb, attn_out;
         std::unique_ptr<DeviceBuffer> gate, up, gate_s, mlp_mid, down, moe_out;
         std::unique_ptr<DeviceBuffer> smh_b, pmh_b, logits_b;
+        std::unique_ptr<DeviceBuffer> sub_norm, gate_vec, cx, cy;  // LFM3 scratch
         bool ok() const {
             return xb && xnb && qb && kb && vb && attn_out &&
                    gate && up && gate_s && mlp_mid && down && moe_out &&
@@ -389,6 +404,9 @@ private:
     std::unique_ptr<DeviceBuffer> moe_gb_, moe_ub_, moe_db_, moe_acc_tmp_;
     bool run_range(const std::vector<int> & tokens, int start_pos,
                    std::vector<float> * logits, std::string & err, bool record = true);
+    bool load_lfm3(int max_pos, std::string & err);
+    bool run_range_lfm3(const std::vector<int> & tokens, int start_pos,
+                        std::vector<float> * logits, std::string & err, bool record);
     int next_pos_ = 0;
     bool block_mode_ = false;
     int block_size_ = 64;
