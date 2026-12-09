@@ -166,6 +166,10 @@ bool type_is_quant(Type t) {
 }
 
 static Type type_from_id(uint32_t id) {
+    // These ids follow gguf-py's GGMLQuantizationType enum (Q5_0=6, Q5_1=7,
+    // Q8_0=8, Q8_1=9, Q2_K=10 ... Q6_K=14), not the older ggml.h ordering
+    // (Q5_0=4, Q2_K=6, Q4_K=8, Q6_K=10). The LFM3 Q4_K_M files carry 12/14
+    // for Q4_K/Q6_K; keep this table in sync with gguf-py.
     switch (id) {
         case 0:  return Type::F32;
         case 1:  return Type::F16;

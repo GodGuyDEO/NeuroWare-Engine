@@ -19,6 +19,7 @@ build() {
 if [ "$1" = "--all" ]; then
     build test-core    "$HERE/engine.cpp" "$HERE/test_core.cpp"
     build test-forward "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/test_forward.cpp"
+    build test-lfm3    "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/test_lfm3.cpp"
     build test-gen     "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/test_generate.cpp"
     build test-tok     "$HERE/engine.cpp" "$HERE/tokenizer.cpp" "$HERE/test_tokenizer.cpp"
     build test-texattn "$HERE/engine.cpp" "$HERE/test_texattn.cpp"
@@ -31,7 +32,7 @@ if [ "$1" = "--all" ]; then
     build bench        "$HERE/engine.cpp" "$HERE/bench.cpp"
     # Shared lib for the Python RCE KV adapter (ctypes).
     $CXX $FLAGS -shared -fPIC "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/tokenizer.cpp" "$HERE/nwkv_shim.cpp" -o /tmp/libnwkvshim.so -ldl
-    echo "built: nw-test-core nw-test-forward nw-test-gen nw-test-tok nw-test-texattn nw-test-kvt-blocks nw-test-forward-block nw-test-partial nw-test-qwen35-inspect nw-test-qwen35-forward nw-gen nw-bench libnwkvshim"
+    echo "built: nw-test-core nw-test-forward nw-test-lfm3 nw-test-gen nw-test-tok nw-test-texattn nw-test-kvt-blocks nw-test-forward-block nw-test-partial nw-test-qwen35-inspect nw-test-qwen35-forward nw-gen nw-bench libnwkvshim"
     exit 0
 fi
 
