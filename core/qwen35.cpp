@@ -321,10 +321,21 @@ bool Qwen35Forward::run_gdn(Qwen35Layer & L, int pos, std::string & err) {
 
     dev_->get(*gdn_qkv_, gdn_qkv_host_.data(), 0, size_t(gdn_qkv_host_.size()) * 4);
     dev_->get(*gdn_z_, gdn_z_host_.data(), 0, size_t(gdn_z_host_.size()) * 4);
+    if (std::getenv("NW_QWEN35_DUMP_GDN")) {
+        std::fprintf(stderr, "ZOUT");
+        for (int c = 0; c < std::min(16, d_inner_); ++c) std::fprintf(stderr, " %.6f", gdn_z_host_[c]);
+        std::fprintf(stderr, "\n");
+    }
     std::vector<float> alpha(n_v_heads_), beta(n_v_heads_);
     dev_->get(*gdn_alpha_, alpha.data(), 0, size_t(alpha.size()) * 4);
     dev_->get(*gdn_beta_, beta.data(), 0, size_t(beta.size()) * 4);
     for (int h = 0; h < n_v_heads_; ++h) beta[h] = sigmoidf(beta[h]);
+    if (std::getenv("NW_QWEN35_DUMP_GDN")) {
+        std::fprintf(stderr, "SCALARS");
+        for (int h = 0; h < 3; ++h)
+            std::fprintf(stderr, " | a%d=%.6f b%d=%.6f dt=%.6f sa=%.6f", h, alpha[h], h, beta[h], L.ssm_dt[h], L.ssm_a[h]);
+        std::fprintf(stderr, "\n");
+    }
 
     // Depthwise causal conv over the last conv_k qkv vectors, then SiLU.
     std::fill(conv_in_host_.begin(), conv_in_host_.end(), 0.f);
@@ -341,6 +352,11 @@ bool Qwen35Forward::run_gdn(Qwen35Layer & L, int pos, std::string & err) {
         }
         conv_out_host_[c] = siluf(acc);
     }
+    if (std::getenv("NW_QWEN35_DUMP_GDN")) {
+        std::fprintf(stderr, "CONVOUT");
+        for (int c = 0; c < std::min(16, C); ++c) std::fprintf(stderr, " %.6f", conv_out_host_[c]);
+        std::fprintf(stderr, "\n");
+    }
     for (int k = 0; k < conv_k_ - 2; ++k) {
         std::memcpy(&L.gdn_conv[size_t(k) * C], &conv_in_host_[size_t(k + 1) * C],
                     size_t(C) * 4);
@@ -354,12 +370,25 @@ bool Qwen35Forward::run_gdn(Qwen35Layer & L, int pos, std::string & err) {
     float * vc = conv_out_host_.data() + qk_dim;
     for (int h = 0; h < n_group_; ++h) l2norm_128(qc + size_t(h) * d_state_, d_state_);
     for (int h = 0; h < n_group_; ++h) l2norm_128(kc + size_t(h) * d_state_, d_state_);
+    if (std::getenv("NW_QWEN35_DUMP_GDN")) {
+        std::fprintf(stderr, "QNORM");
+        for (int c = 0; c < d_state_; ++c) std::fprintf(stderr, " %.6f", qc[c]);
+        std::fprintf(stderr, "\n");
+        std::fprintf(stderr, "KNORM");
+        for (int c = 0; c < d_state_; ++c) std::fprintf(stderr, " %.6f", kc[c]);
+        std::fprintf(stderr, "\n");
+        std::fprintf(stderr, "VAL");
+        for (int c = 0; c < head_v_dim_; ++c) std::fprintf(stderr, " %.6f", vc[c]);
+        std::fprintf(stderr, "\n");
+    }
 
     const float inv_sqrt_d = 1.f / std::sqrt(float(d_state_));
     for (int h = 0; h < n_v_heads_; ++h) {
-        const int kh = std::getenv("NW_QWEN35_GDN_GROUPS") && std::atoi(std::getenv("NW_QWEN35_GDN_GROUPS")) == 0
-            ? h % n_group_
-            : h * n_group_ / n_v_heads_;   // blocked GQA: v heads 2g,2g+1 share group g
+        const int gdn_groups = std::getenv("NW_QWEN35_GDN_GROUPS") ? std::atoi(std::getenv("NW_QWEN35_GDN_GROUPS")) : 0;
+        // 0 (default) = strided h%16, the layout ggml/Qwen3.5 uses for the v-head
+        // -> kv-group map; 1 = blocked h*16/32. Blocked was a regression (gives
+        // token 166248 "egner" instead of keeping 11751 in the top).
+        const int kh = gdn_groups == 0 ? h % n_group_ : h * n_group_ / n_v_heads_;
         const float * qh = qc + size_t(kh) * d_state_;
         const float * khv = kc + size_t(kh) * d_state_;
         const float * vh = vc + size_t(h) * head_v_dim_;
@@ -385,13 +414,41 @@ bool Qwen35Forward::run_gdn(Qwen35Layer & L, int pos, std::string & err) {
             for (int i = 0; i < d_state_; ++i) sum += S[size_t(i) * d_state_ + j] * qh[i];
             outh_host_[j] = sum * inv_sqrt_d;
         }
+        if (h == 0 && std::getenv("NW_QWEN35_DUMP_GDN")) {
+            std::fprintf(stderr, "CFG n_group=%d n_v=%d head_v=%d d_state=%d d_inner=%d C=%d q_dim=%d\n",
+                         n_group_, n_v_heads_, head_v_dim_, d_state_, d_inner_,
+                         d_inner_ + 2 * n_group_ * d_state_, n_group_ * d_state_);
+        }
+        if (h == 0 && std::getenv("NW_QWEN35_DUMP_GDN")) {
+            std::fprintf(stderr, "S h0 |");
+            for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) std::fprintf(stderr, " %.6f", S[size_t(i) * d_state_ + j]);
+            std::fprintf(stderr, "\n");
+        }
+        if (std::getenv("NW_QWEN35_DUMP_GDN")) {
+            std::fprintf(stderr, "OUTH p%d h%d", pos, h);
+            for (int j = 0; j < head_v_dim_; ++j) std::fprintf(stderr, " %.6f", outh_host_[j]);
+            std::fprintf(stderr, "\n");
+        }
         rmsnorm_host(outh_host_.data(), L.ssm_norm_host.data(), outh_host_.data(), head_v_dim_);
+        if (h == 0 && std::getenv("NW_QWEN35_DUMP_GDN")) {
+            std::fprintf(stderr, "N2 ");
+            for (int j = 0; j < head_v_dim_; ++j) std::fprintf(stderr, "%.6f ", outh_host_[j]);
+            std::fprintf(stderr, "\n");
+            std::fprintf(stderr, "Z0 ");
+            for (int j = 0; j < head_v_dim_; ++j) std::fprintf(stderr, "%.6f ", zh[j]);
+            std::fprintf(stderr, "\n");
+        }
         for (int j = 0; j < head_v_dim_; ++j) {
             gdn_out_host_[size_t(h) * head_v_dim_ + j] = outh_host_[j] * siluf(zh[j]);
         }
     }
 
     dev_->set(*gdn_out_dev_, gdn_out_host_.data(), 0, size_t(gdn_out_host_.size()) * 4);
+    if (std::getenv("NW_QWEN35_DUMP_GDN")) {
+        std::fprintf(stderr, "GDNOUT p%d", pos);
+        for (int j = 0; j < d_inner_; ++j) std::fprintf(stderr, " %.6f", gdn_out_host_[j]);
+        std::fprintf(stderr, "\n");
+    }
     dev_->gemv_acc(*L.ssm_out, 0, n_embd_, *gdn_out_dev_, *xb_);
 
     // FFN.
@@ -433,12 +490,24 @@ bool Qwen35Forward::run_range(const std::vector<int> & tokens, int start_pos,
             }
         }
         dev_->set(*xb_, e.data(), 0, size_t(n_embd_) * 4);
+        if (std::getenv("NW_QWEN35_DUMP_EMB") && tok == 760) {
+            std::printf("EMB");
+            for (int d = 0; d < 16; ++d) std::printf(" %.6f", e[size_t(d)]);
+            std::printf("\n");
+        }
 
         for (auto & L : layers_) {
             if (L.gdn) {
                 if (!run_gdn(L, pos, err)) return false;
             } else {
                 if (!run_attn(L, pos, err)) return false;
+            }
+            if (std::getenv("NW_QWEN35_DUMP_H")) {
+                std::vector<float> hb(n_embd_);
+                dev_->get(*xb_, hb.data(), 0, size_t(n_embd_) * 4);
+                std::printf("H %d", int(&L - layers_.data()));
+                for (int d = 0; d < 16; ++d) std::printf(" %.6f", hb[size_t(d)]);
+                std::printf("\n");
             }
         }
         if (logits && i + 1 == tokens.size()) {

@@ -39,7 +39,21 @@ int main(int argc, char ** argv) {
     const double t_load = now_sec();
     std::fprintf(stderr, "timing: gguf %.2fs load %.2fs\n", t_gguf - t_start, t_load - t_gguf);
 
-    const std::vector<int> ids = tok.encode(prompt);
+    const std::vector<int> ids = [&] {
+        if (const char * s = std::getenv("NW_QWEN35_IDS")) {
+            std::vector<int> v;
+            char * end = nullptr;
+            const char * p = s;
+            while (p && *p) {
+                long x = std::strtol(p, &end, 10);
+                if (end == p) break;
+                v.push_back(int(x));
+                p = end;
+            }
+            return v;
+        }
+        return tok.encode(prompt);
+    }();
     std::fprintf(stderr, "prompt ids(%zu):", ids.size());
     for (int x : ids) std::fprintf(stderr, " %d", x);
     std::fprintf(stderr, "\n");
@@ -74,12 +88,12 @@ int main(int argc, char ** argv) {
         out.push_back(next);
     }
 
-    std::printf("TOP5");
+    std::printf("TOP20");
     std::vector<int> order(logits.size());
     for (int i = 0; i < int(logits.size()); ++i) order[i] = i;
-    std::partial_sort(order.begin(), order.begin() + std::min(5, int(order.size())), order.end(),
+    std::partial_sort(order.begin(), order.begin() + std::min(20, int(order.size())), order.end(),
                      [&](int a, int b) { return logits[a] > logits[b]; });
-    for (int k = 0; k < std::min(5, int(order.size())); ++k) {
+    for (int k = 0; k < std::min(20, int(order.size())); ++k) {
         std::printf(" | %d:%.3f:%s", order[k], logits[order[k]], tok.decode({order[k]}).c_str());
     }
     if (const char * want = std::getenv("NW_QWEN35_LOGIT_TOKEN")) {

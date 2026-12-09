@@ -13,7 +13,7 @@ def W(n):
     o,K,N=T[n]; return np.asarray(mm[o//4:o//4+N*K]).reshape(N,K)
 def V(n):
     o,K,N=T[n]; assert N==1; return np.asarray(mm[o//4:o//4+K]).copy()
-def rms(x,w,eps=1e-6): return x/np.sqrt(np.mean(x*x)+eps)*w
+def rms(x,w,eps=1e-6): return x/np.sqrt(np.mean(x*x,axis=-1,keepdims=True)+eps)*w
 def silu(x): return x/(1+np.exp(-x))
 def softplus(x): return np.log1p(np.exp(-np.abs(x)))+np.maximum(x,0.0)
 
@@ -75,7 +75,7 @@ def run(layout, vminor, conv_mode, krev, map_mode, ids, qk_minor=False, z_minor=
                     S[i][hh]=S[i][hh]*np.exp(softplus(alpha[hh]+dt_i[hh])*ssa_i[hh])
                     delta=(v[hh]-S[i][hh]@k[kh])*beta[hh]
                     S[i][hh]=S[i][hh]+np.outer(k[kh],delta)
-                    out[hh]=(S[i][hh]@q[kh])/np.sqrt(d_state)
+                    out[hh]=(S[i][hh].T@q[kh])/np.sqrt(d_state)   # S is [state, value]; output is S^T q
                 if z_minor:
                     z=z.reshape(d_state,n_v).T.copy()
                 o2=rms(out.reshape(n_v,head_v),V(f"blk.{i}.ssm_norm.weight"))
@@ -90,7 +90,7 @@ if __name__=="__main__":
     ids=[760,6511,314,9338,369]
     for qkm in [False,True]:
         for zm in [False,True]:
-            for mp in ["strided","blocked"]:
-                lg=run("split",False,"file",1,mp,ids,qkm,zm)
+            for mp in ["strided"]:
+                lg=run("split",False,"stack",0,mp,ids,qkm,zm)
                 top=int(np.argmax(lg)); t5=np.argsort(lg)[-5:][::-1]
                 print(f"qk_minor={int(qkm)} z_minor={int(zm)} map={mp:8s} argmax={top:6d} 11751={lg[11751]:7.3f} top5={[(int(t),round(float(lg[t]),1)) for t in t5[:3]]}")
