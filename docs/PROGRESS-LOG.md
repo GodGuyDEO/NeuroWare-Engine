@@ -94,3 +94,25 @@ Next: power up a Maxwell host and run the same battery; then the throughput
 gate (pre-Pascal auto-select or texture-loop profile). Raw:
 `results/machines/M11x-R2-Fermi-20261209/` (remote), summary copied to
 `runs/fermi/`.
+
+## 2026-12-09 — LFM3 tokenizer fixed; architecture is the gate
+
+The LFM3 tokenizer was the first blocker: the engine rejected
+`pretokenizer 'lfm2'`. Ported the llama.cpp Llama-3 split (`\p{N}{1,3}`
+digit grouping), whole-word `ignore_merges`, and the BOS prepend (124894) in
+core/tokenizer.cpp/.h; test_tokenizer gained a `--text` id dump. Validated
+against the HF tokenizer.json on six prompts (contractions, space-before-
+punctuation, repeated spaces, 1999/2024, café/naïve/🙂): all IDs match. Remote
+build passes; remote nw-test-tok prints 124894 597 5205 302 3980 355.
+
+Second blocker: the LFM3 architecture. It is a hybrid: shortconv-only blocks
+0/1/3/.../23 and attention blocks 2/4/.../22 (attn_q/k/v/output, q/k norm,
+attn_gate); shortconv blocks have shortconv.in_proj/conv/out_proj and no
+attention. The engine's llama forward requires attention in every block and
+fails on `blk.0.attn_output.weight`. The engine core has no LFM arch; llama.cpp
+has lfm2/lfm2moe but no lfm3 (8be759e6f). Testing LFM3 needs an LFM3 hybrid
+arch port (shortconv causal conv l_cache 7 + attention blocks with head_dim
+128, GQA, sliding window, QK norm/gate), or a llama-arch LFM3 variant.
+
+Not a tokenizer failure; the model load is. Next: implement the LFM3 hybrid
+arch, or test qwen2.5-1.5B on the Fermi as a supported larger-model data point.
