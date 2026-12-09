@@ -171,3 +171,22 @@ instances at long context (two fresh engines doing the same 1536-token
 prefill differ by ~0.5 max_rel). Compare KV before/after within one engine
 instance, as the test does; cross-engine generation comparisons are only
 meaningful at short context.
+
+## Device coverage (2026-12-08)
+
+The effective floor is **GL 3.3 core**, not 4.6: the ladder tries 4.6 → 4.3 →
+3.3 hardware, then software, and the texture path runs on 3.3. Fermi's
+documented ceiling is 3.3 (NVIDIA 195.36 exposed 3.3 to Fermi; nouveau reports
+the GT 335M at 3.3.0 core), so Fermi is covered by the texture path. Maxwell
+reports 4.5/4.6 and is covered by the 4.3 compute rung. Pre-3.3 (G8x/GT2xx)
+remains unsupported (no GL 3.3).
+
+Two portability fixes landed this cycle: the texture fallback now prefers a
+hardware 3.3 context over the default display's llvmpipe, and GL entry points
+resolve through the current context (eglGetProcAddress/wglGetProcAddress)
+when libGL does not export them. Measured on an RTX 2080 Ti and T400: the
+0.5B and 1.5B outputs are token-identical between the texture and compute
+paths, and the C++ texture-path tests pass. No Fermi or Maxwell hardware is
+attached here; see PROGRESS-LOG.md for the full evidence table and the parked
+performance gate (texture is correct but 25–45x slower than compute on the
+2080 Ti).
