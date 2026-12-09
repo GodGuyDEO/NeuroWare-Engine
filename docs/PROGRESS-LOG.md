@@ -155,3 +155,13 @@ max_rel 4.8e-06) after the rebuild.
 
 Commits pushed: fc20fa8 (conv fix), 379930a (log), 4489c15 (regression test
 + gguf-py enum comment), 442720b (layer-pattern comment).
+
+## 2026-12-09 — tokenizer round-trip label (false LOSSY on BOS-prepended tokenizers)
+
+`nw-gen` printed "round-trip LOSSY" for LFM3 because the engine prepends BOS
+124894 and `tok.decode(ids)` renders it as `<|startoftext|>`, so the decoded
+string never equaled the prompt even though the ids were correct. The check
+now strips the leading BOS (from `tokenizer.ggml.bos_token_id`) and compares
+`decode(content) == prompt` plus `encode(decode(content)) == ids`. LFM3 and
+qwen2.5 both report exact; the check is now a true id round-trip, not a string
+equality.

@@ -98,9 +98,16 @@ int main(int argc, char ** argv) {
         for (int t : ids) { printf(" %d", t); }
         printf("\n");
     }
+    // Round-trip the content ids (the engine may prepend a BOS that is not part
+    // of the prompt text); compare decode/re-encode, not the raw string.
+    const int bos = g.u32_meta.count("tokenizer.ggml.bos_token_id")
+                        ? int(g.u32_meta.at("tokenizer.ggml.bos_token_id")) : -1;
+    std::vector<int> content = ids;
+    if (!content.empty() && bos >= 0 && content.front() == bos) content.erase(content.begin());
+    const std::string dec = tok.decode(content);
+    const bool rt_ok = (dec == prompt) && (tok.encode(dec) == ids);
     printf("prompt      : %zu tokens  (%.1f ms, round-trip %s)\n",
-           ids.size(), t_tok * 1e3,
-           tok.decode(ids) == prompt ? "exact" : "LOSSY");
+           ids.size(), t_tok * 1e3, rt_ok ? "exact" : "LOSSY");
 
     // ---- prefill + decode loop ------------------------------------------
     std::vector<float> logits;
