@@ -186,7 +186,13 @@ hardware 3.3 context over the default display's llvmpipe, and GL entry points
 resolve through the current context (eglGetProcAddress/wglGetProcAddress)
 when libGL does not export them. Measured on an RTX 2080 Ti and T400: the
 0.5B and 1.5B outputs are token-identical between the texture and compute
-paths, and the C++ texture-path tests pass. No Fermi or Maxwell hardware is
-attached here; see PROGRESS-LOG.md for the full evidence table and the parked
-performance gate (texture is correct but 25–45x slower than compute on the
-2080 Ti).
+paths, and the C++ texture-path tests pass. The Fermi GT 335M is attached
+and the core runs it (2026-12-09): pinned `NW_GL_DEVICE=1 NW_GL_FORCE=texture`,
+`nw-test-core`, `nw-test-texattn`, `nw-test-forward` (0.5B, argmax 90,
+max_rel 1.609e-05), `nw-test-gen` (batch=incremental), `nw-test-partial` and
+`nw-test-kvt-blocks` all pass; Tiny-Moe 16-token GPU vs CPU text is identical
+(0.96 vs 3.30 tok/s). Raw: `results/machines/M11x-R2-Fermi-20261209/`.
+Maxwell is above the floor and shares the texture path but no Maxwell host is
+attached, so it remains documented, not runtime-tested. The parked performance
+gate stands: correct but not faster than CPU for a tiny model on this 1.07 GHz
+host; on the 2080 Ti the texture path is 25–45x slower than compute.

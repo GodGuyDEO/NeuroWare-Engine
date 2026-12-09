@@ -59,3 +59,38 @@ next gate: (a) profile the texture GEMV row loop for a structural fix (one
 fragment per row is serial in K), (b) add a pre-Pascal auto-select that
 prefers texture on Kepler/Maxwell and compute on Pascal+, or (c) leave the
 explicit `NW_GL_FORCE` switch. Not started without an explicit GO.
+
+## 2026-12-09 — M11x R2 Fermi GT 335M: core runs
+
+First on-target run (the local host had no Fermi). Machine: Dell M11x R2,
+i5-520U (4 threads, 1.07 GHz), GT215M [GeForce GT 335M] (01:00.0), GF106/Fermi,
+compute 2.1, nouveau + Mesa 26.1.6, NVA3 GL 3.3 core, /dev/dri/card1. No
+proprietary NVIDIA driver, so the compute rung is unavailable; the core runs the
+GL 3.3 texture path. Built on target with `sh core/build.sh --all` (exit 0) and
+run pinned with `NW_GL_DEVICE=1 NW_GL_FORCE=texture`.
+
+- `nw-test-core` ALL OK: quant resident vs tiled(16) 7.36e-07 … 8.75e-06, ops
+  and attention (scores 6.31e-07, out 4.56e-07) OK.
+- `nw-test-texattn` ALL OK.
+- `nw-test-forward` qwen2.5-0.5B: CPU argmax 90 = GL argmax 90,
+  max_rel 1.609e-05, ALL OK.
+- `nw-test-gen` qwen2.5-0.5B, 8 tokens: batch and incremental identical
+  (`90 16 92 47822 17 31716 374 279`); 0.05 vs 0.25 tok/s; ALL OK.
+- `nw-test-partial` and `nw-test-kvt-blocks` OK.
+- Tiny-Moe Q4_K_M, 16 tokens: GPU vs CPU text identical
+  (`10. ↨so, if you want to find the area of`), GPU 16.61 s (0.96 tok/s) vs
+  CPU 4.85 s (3.30 tok/s). Correct, not faster.
+
+Fixture caveat: the harnesses use tokens {400,1200,9000}; Tiny-Moe's vocab is
+4096, so those run on the 0.5B (vocab 151936). The Tiny-Moe run is the
+real-model check; the 0.5B is the harness check.
+
+Coverage: the floor is GL 3.3 and the GT 335M is exactly that. Maxwell
+(compute 5.0+) shares the texture path and is above the floor; no Maxwell host
+is attached. The 0.5B fits under the texture path; BAR1 256M is the PCIe
+aperture, not VRAM.
+
+Next: power up a Maxwell host and run the same battery; then the throughput
+gate (pre-Pascal auto-select or texture-loop profile). Raw:
+`results/machines/M11x-R2-Fermi-20261209/` (remote), summary copied to
+`runs/fermi/`.
