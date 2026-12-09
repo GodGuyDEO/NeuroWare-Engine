@@ -372,6 +372,10 @@ bool Forward::load_lfm3(int mp, std::string & err) {
             L.conv_state.assign(size_t(L.conv_k - 1) * n_embd, 0.0f);
             if (!L.conv_in_proj || !L.conv_out_proj) { err = "missing shortconv projections in " + p; return false; }
         } else {
+            // LFM3's public config alternates conv, conv, full_attention, conv,
+            // sliding_attention, ...: among attention blocks, full attention is
+            // layer 2 mod 4 and sliding attention is 0 mod 4. If a variant ships
+            // layer_types in metadata, read that instead of assuming this pattern.
             L.layer_type = (i % 4 == 2) ? 1 : 2;
             L.attn_q = load_w(p + "attn_q.weight");
             L.attn_k = load_w(p + "attn_k.weight");
