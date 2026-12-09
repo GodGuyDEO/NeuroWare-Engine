@@ -143,5 +143,15 @@ Evidence:
   indexing). Do not re-litigate the Q6_K path without the harness fixed.
 - `nw-test-core` ALL OK; qwen2.5-0.5b control unchanged.
 
-Working tree: `core/forward.cpp` (conv load), `core/test_forward.cpp`
-(token args) modified, uncommitted.
+Regression test: `nw-test-lfm3 <gguf> [expected_argmax]` (core/test_lfm3.cpp,
+build target in build.sh --all) loads a real LFM3 GGUF, runs the Paris prompt
+on CPU/GL, and fails if the argmax != 4741 (Q4_K_M sentinel) or devices
+disagree. Q4_K_M passes (CPU=GL argmax 4741, max_rel 7.3e-07); the
+Uncensored-AD Q4_K_M file also passes (argmax 4741, max_rel 5.044e-07) and
+generates coherently ("Paris. Statement: ..." at 25.74 tok/s on GL). A
+transposed conv kernel regresses the argmax to 278, so this guards the fix.
+`nw-test-core` ALL OK; qwen2.5-0.5b control still passes (argmax 90,
+max_rel 4.8e-06) after the rebuild.
+
+Commits pushed: fc20fa8 (conv fix), 379930a (log), 4489c15 (regression test
++ gguf-py enum comment), 442720b (layer-pattern comment).
