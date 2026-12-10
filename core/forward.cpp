@@ -837,7 +837,8 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
     // HF output_hidden_states ([emb] + one per layer).
     std::vector<float> hid_all;
     const bool dump_hid = getenv("NW_DUMP_HID") != nullptr;
-    auto dump_layer = [&]() { if (dump_hid) { std::vector<float> hb(ne); dev.get(*xb, hb.data(), 0, ne); hid_all.insert(hid_all.end(), hb.begin(), hb.end()); } };
+    const bool dump_conv = getenv("NW_DUMP_CONV") != nullptr;
+    auto dump_layer = [&]() { if (dump_hid) { std::vector<float> hb(ne); dev.get(*xb, hb.data(), 0, ne * 4); hid_all.insert(hid_all.end(), hb.begin(), hb.end()); } };
     for (size_t i = 0; i < tokens.size(); i++) {
         const int pos = start_pos + int(i);
         const int tok = tokens[i];
@@ -888,9 +889,32 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                     s[K - 2] = gated;
                 }
                 dev.set(*cy, cyh.data(), 0, cy->size);
+                if (dump_conv && li == 0 && i == (int)tokens.size()-1) {
+                    std::vector<float> cydv(ne); dev.get(*cy, cydv.data(), 0, ne);
+                    FILE *cd = fopen("/tmp/engine_cy_dev.bin","wb");
+                    if (cd) { fwrite(cydv.data(), sizeof(float), ne, cd); fclose(cd); }
+                }
                 dev.gemv_all(*L.conv_out_proj, *cy, *down);
                 dev.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
                 dev.add(*xb, *sub_norm, *xb, n_embd);
+                if (dump_conv && li == 0 && i == (int)tokens.size()-1) {
+                    std::vector<float> sb(ne), xb1v(ne), dh(ne);
+                    dev.get(*sub_norm, sb.data(), 0, ne * 4);
+                    dev.get(*xb, xb1v.data(), 0, ne * 4);
+                    dev.get(*down, dh.data(), 0, ne * 4);
+                    FILE *co = fopen("/tmp/engine_conv0.bin","wb");
+                    if (co) { fwrite(sb.data(), sizeof(float), ne, co); fwrite(xb1v.data(), sizeof(float), ne, co); fclose(co); }
+                    FILE *cb = fopen("/tmp/engine_conv0b.bin","wb");
+                    if (cb) { fwrite(cxh.data(), sizeof(float), 3*ne, cb); fwrite(cyh.data(), sizeof(float), ne, cb); fwrite(dh.data(), sizeof(float), ne, cb); fclose(cb); }
+                    // read device cy back with the correct BYTE count (ne floats = ne*4 bytes), and dump out_proj K/N
+                    {
+                        std::vector<float> cydv(ne); dev.get(*cy, cydv.data(), 0, ne*4);
+                        FILE *cd2 = fopen("/tmp/engine_cy_dev2.bin","wb");
+                        if (cd2) { fwrite(cydv.data(), sizeof(float), ne, cd2); fclose(cd2); }
+                        FILE *kn = fopen("/tmp/engine_outproj_kn.bin","wb");
+                        if (kn) { int K = L.conv_out_proj->K, N = L.conv_out_proj->N; fwrite(&K,4,1,kn); fwrite(&N,4,1,kn); fclose(kn); }
+                    }
+                }
             } else {
                 // gated attention: norm -> qkv -> QK norm -> per-layer RoPE -> KV
                 // -> attention -> per-head sigmoid gate -> o_proj -> post norm -> residual
@@ -917,6 +941,15 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                 }
                 dev.set(*attn_out, aoh.data(), 0, attn_out->size);
                 dev.gemv_all(*L.attn_output, *attn_out, *down);
+                if (li == 2 && pos == (int)tokens.size() - 1 && getenv("NW_DUMP_ATTN")) {
+                    std::vector<float> aoh2(n_head * head_dim), dn2(n_embd);
+                    dev.get(*attn_out, aoh2.data(), 0, aoh2.size()*4);
+                    dev.get(*down, dn2.data(), 0, dn2.size()*4);
+                    FILE* fa = fopen("/tmp/engine_attn2.bin","wb");
+                    fwrite(aoh2.data(), sizeof(float), aoh2.size(), fa);
+                    fwrite(dn2.data(), sizeof(float), dn2.size(), fa);
+                    fclose(fa);
+                }
                 dev.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
                 dev.add(*xb, *sub_norm, *xb, n_embd);
             }
