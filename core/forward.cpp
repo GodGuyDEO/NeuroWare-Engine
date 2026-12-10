@@ -337,6 +337,7 @@ bool Forward::load_lfm3(int mp, std::string & err) {
     embedding_norm = gguf.find("embedding_norm.weight") ? load_vec("embedding_norm.weight") : nullptr;
 
     layers.resize(size_t(n_layer));
+    const int win_override = getenv("NW_LFM3_WINDOW") ? atoi(getenv("NW_LFM3_WINDOW")) : -1;
     for (int i = 0; i < n_layer; i++) {
         const std::string p = "blk." + std::to_string(i) + ".";
         Layer & L = layers[size_t(i)];
@@ -391,7 +392,7 @@ bool Forward::load_lfm3(int mp, std::string & err) {
         }
         if (!L.attn_norm || !L.ffn_norm || !L.post_attn_norm || !L.post_ffn_norm ||
             !L.ffn_gate || !L.ffn_up || !L.ffn_down) { err = "missing norms/FFN tensors in " + p; return false; }
-        const int win = (L.layer_type == 2) ? 256 : 0;
+        const int win = (win_override >= 0) ? win_override : ((L.layer_type == 2) ? 256 : 0);
         L.resident_tokens = win;
         L.kv_dim = n_kv_head * head_dim;
         const size_t kv_b = size_t(L.kv_dim) * 4;
