@@ -16,6 +16,16 @@ build() {
     $CXX $FLAGS "$@" -o "/tmp/nw-$name" -ldl
 }
 
+# CUDA backend build (sm_75 for this hardware). Needs a local CUDA toolkit.
+NVCC=${NVCC:-nvcc}
+CUDA_LIB=${CUDA_LIB:-$HOME/cuda-12.9/lib64}
+CUDA_FLAGS="-arch=sm_75 -std=c++17 -O2 -I $HERE"
+build_cuda() {
+    name=$1; shift
+    LD_LIBRARY_PATH=$CUDA_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} \
+    $NVCC $CUDA_FLAGS "$@" -o "/tmp/nw-$name" -lcudart -ldl
+}
+
 if [ "$1" = "--all" ]; then
     build test-core    "$HERE/engine.cpp" "$HERE/test_core.cpp"
     build test-forward "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/test_forward.cpp"
@@ -32,8 +42,19 @@ if [ "$1" = "--all" ]; then
     build bench        "$HERE/engine.cpp" "$HERE/bench.cpp"
     # Shared lib for the Python RCE KV adapter (ctypes).
     $CXX $FLAGS -shared -fPIC "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/tokenizer.cpp" "$HERE/nwkv_shim.cpp" -o /tmp/libnwkvshim.so -ldl
+    # CUDA backend (sm_75) logits validation: CPU vs CUDA forward.
+    if command -v $NVCC >/dev/null 2>&1; then
+        build_cuda test-cuda-logits "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/cuda_device.cu" "$HERE/test_cuda_logits.cpp"
+        echo "built: nw-test-cuda-logits"
+    fi
     echo "built: nw-test-core nw-test-forward nw-test-lfm3 nw-test-gen nw-test-tok nw-test-texattn nw-test-kvt-blocks nw-test-forward-block nw-test-partial nw-test-qwen35-inspect nw-test-qwen35-forward nw-gen nw-bench libnwkvshim"
     exit 0
+fi
+
+if [ "$1" = "--cuda" ]; then
+    shift
+    build_cuda test-cuda-logits "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/cuda_device.cu" "$HERE/test_cuda_logits.cpp" || exit 1
+    exec /tmp/nw-test-cuda-logits "$@"
 fi
 
 build test-core "$HERE/engine.cpp" "$HERE/test_core.cpp"
