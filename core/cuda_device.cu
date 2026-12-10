@@ -284,48 +284,61 @@ __global__ void attn_vsum_mh_kernel(const float* __restrict__ probs, const float
 static constexpr int kBlock = 256;
 
 class CudaDevice final : public Device {
-    cudaStream_t stream_ = nullptr;  // default stream (0)
+    int dev_ = 0;                      // pinned GPU index
+    cudaStream_t stream_ = nullptr;     // per-device stream (created in ctor)
     std::unordered_map<const uint8_t*, float*> gpu_w_;  // native -> device fp32 weights (N*K)
 
     static void check(cudaError_t e, const char* what) {
         if (e != cudaSuccess) { fprintf(stderr, "CUDA error in %s: %s\n", what, cudaGetErrorString(e)); }
     }
+    // Pin this device before every launch/memcpy so the object is correct even
+    // if another CudaDevice on a different GPU was used last.
+    void bind() const { cudaSetDevice(dev_); }
 
 public:
-    CudaDevice() {
-        int dev = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceProp p; cudaGetDeviceProperties(&p, dev);
-        printf("[cuda] device %d: %s sm_%d%d, %d SMs, %.1f GiB\n", dev, p.name, p.major, p.minor,
+    explicit CudaDevice(int dev_index = 0) : dev_(dev_index) {
+        cudaSetDevice(dev_);
+        if (cudaStreamCreate(&stream_) != cudaSuccess) { fprintf(stderr, "cudaStreamCreate failed\n"); stream_ = nullptr; }
+        cudaDeviceProp p; cudaGetDeviceProperties(&p, dev_);
+        printf("[cuda] device %d: %s sm_%d%d, %d SMs, %.1f GiB\n", dev_, p.name, p.major, p.minor,
                p.multiProcessorCount, p.totalGlobalMem / (1024.0*1024.0*1024.0));
     }
     ~CudaDevice() override {
+        bind();
+        if (stream_) cudaStreamDestroy(stream_);
         for (auto& kv : gpu_w_) if (kv.second) cudaFree(kv.second);
         gpu_w_.clear();
     }
     std::string name() const override { return "CUDA(sm_75)"; }
+    int device_index() const { return dev_; }
+    void bind_device() { bind(); }
 
     std::unique_ptr<DeviceBuffer> alloc(size_t size) override {
+        bind();
         auto b = std::make_unique<DeviceBuffer>();
         b->size = size;
         if (size > 0) { check(cudaMalloc(&b->cuda_buf, size), "alloc"); }
         return b;
     }
     void set(DeviceBuffer& b, const void* src, size_t off, size_t n) override {
+        bind();
         if (n == 0) return;
         // blocking (CPU set was synchronous): keeps ordering obvious.
         check(cudaMemcpy((uint8_t*)b.cuda_buf + off, src, n, cudaMemcpyHostToDevice), "set H2D");
     }
     void get(const DeviceBuffer& b, void* dst, size_t off, size_t n) const override {
+        bind();
         if (n == 0) return;
         // blocking: the caller reads the result immediately (final logits).
         check(cudaMemcpy(dst, (uint8_t*)b.cuda_buf + off, n, cudaMemcpyDeviceToHost), "get D2H");
     }
     // Make pending device work visible before the caller reads back.
-    void sync() override { cudaStreamSynchronize(stream_); }
+    void sync() override {
+        bind(); cudaStreamSynchronize(stream_); }
 
     std::unique_ptr<WeightMatrix> pack_weights(Type type, const uint8_t* src, int K, int N,
                                               std::string& err) override {
+        bind();
         if (cb_shader_mode(type) < 0) { err = "unsupported weight type"; return nullptr; }
         auto w = std::make_unique<WeightMatrix>();
         w->type = type; w->K = K; w->N = N; w->native = src;
@@ -354,6 +367,7 @@ public:
     }
 
     void gemv(const WeightMatrix& w, int row0, int rows, const DeviceBuffer& x, DeviceBuffer& y) override {
+        bind();
         float* W = gpu_w(w);
         if (!W) { fprintf(stderr, "cuda gemv: no gpu weight for native %p\n", w.native); return; }
         int grid = rows;
@@ -361,6 +375,7 @@ public:
         check(cudaGetLastError(), "gemv launch");
     }
     void gemv_acc(const WeightMatrix& w, int row0, int rows, const DeviceBuffer& x, DeviceBuffer& y) override {
+        bind();
         float* W = gpu_w(w);
         if (!W) { fprintf(stderr, "cuda gemv_acc: no gpu weight\n"); return; }
         gemv_acc_kernel<<<rows, kBlock, 0, stream_>>>(W, (const float*)x.cuda_buf, (float*)y.cuda_buf, row0, rows, w.K);
@@ -368,65 +383,79 @@ public:
     }
 
     void rmsnorm(const DeviceBuffer& x, const DeviceBuffer& w, DeviceBuffer& y, int n, float eps) override {
+        bind();
         rmsnorm_kernel<<<1, kBlock, 0, stream_>>>((const float*)x.cuda_buf, (const float*)w.cuda_buf,
                                                   (float*)y.cuda_buf, n, eps);
         check(cudaGetLastError(), "rmsnorm launch");
     }
     void qk_norm(DeviceBuffer& x, const DeviceBuffer& w, int n_heads, int head_dim, float eps) override {
+        bind();
         qk_norm_kernel<<<n_heads, kBlock, 0, stream_>>>((float*)x.cuda_buf, (const float*)w.cuda_buf,
                                                         n_heads, head_dim, eps);
         check(cudaGetLastError(), "qk_norm launch");
     }
     void softmax(const DeviceBuffer& x, DeviceBuffer& y, int n) override {
+        bind();
         softmax_kernel<<<1, kBlock, 0, stream_>>>((const float*)x.cuda_buf, (float*)y.cuda_buf, n);
         check(cudaGetLastError(), "softmax launch");
     }
     void silu(const DeviceBuffer& x, DeviceBuffer& y, int n) override {
+        bind();
         silu_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream_>>>((const float*)x.cuda_buf, (float*)y.cuda_buf, n);
         check(cudaGetLastError(), "silu launch");
     }
     void silu_mul(const DeviceBuffer& gate, const DeviceBuffer& up, DeviceBuffer& out, int n) override {
+        bind();
         silu_mul_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream_>>>(
             (const float*)gate.cuda_buf, (const float*)up.cuda_buf, (float*)out.cuda_buf, n);
         check(cudaGetLastError(), "silu_mul launch");
     }
     void add(const DeviceBuffer& x, const DeviceBuffer& y, DeviceBuffer& out, int n) override {
+        bind();
         add_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream_>>>((const float*)x.cuda_buf, (const float*)y.cuda_buf, (float*)out.cuda_buf, n);
         check(cudaGetLastError(), "add launch");
     }
     void add_scaled(const DeviceBuffer& x, DeviceBuffer& y, float scale, int n) override {
+        bind();
         add_scaled_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream_>>>((const float*)x.cuda_buf, (float*)y.cuda_buf, scale, n);
         check(cudaGetLastError(), "add_scaled launch");
     }
     void mul(const DeviceBuffer& x, const DeviceBuffer& y, DeviceBuffer& out, int n) override {
+        bind();
         mul_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream_>>>((const float*)x.cuda_buf, (const float*)y.cuda_buf, (float*)out.cuda_buf, n);
         check(cudaGetLastError(), "mul launch");
     }
     void rope(const DeviceBuffer& x, int n_heads, int head_dim, int pos, float base) override {
+        bind();
         rope_kernel<<<n_heads, kBlock, 0, stream_>>>((float*)x.cuda_buf, n_heads, head_dim, pos, base);
         check(cudaGetLastError(), "rope launch");
     }
     void attn_scores(const DeviceBuffer& q, const DeviceBuffer& kc, DeviceBuffer& scores, int head_dim, int n_kv, float scale) override {
+        bind();
         attn_scores_kernel<<<n_kv, kBlock, 0, stream_>>>((const float*)q.cuda_buf, (const float*)kc.cuda_buf, (float*)scores.cuda_buf, head_dim, n_kv, scale);
         check(cudaGetLastError(), "attn_scores launch");
     }
     void attn_vsum(const DeviceBuffer& probs, const DeviceBuffer& vc, DeviceBuffer& out, int head_dim, int n_kv) override {
+        bind();
         attn_vsum_kernel<<<head_dim, kBlock, 0, stream_>>>((const float*)probs.cuda_buf, (const float*)vc.cuda_buf, (float*)out.cuda_buf, head_dim, n_kv);
         check(cudaGetLastError(), "attn_vsum launch");
     }
     void attn_scores_mh(const DeviceBuffer& q, const DeviceBuffer& kc, DeviceBuffer& scores, int n_head, int hpk,
                        int head_dim, int n_kv, int kv_stride, float scale) override {
+        bind();
         dim3 grid(n_kv, n_head);
         attn_scores_mh_kernel<<<grid, kBlock, 0, stream_>>>((const float*)q.cuda_buf, (const float*)kc.cuda_buf, (float*)scores.cuda_buf,
                                                           n_head, hpk, head_dim, n_kv, kv_stride, scale);
         check(cudaGetLastError(), "attn_scores_mh launch");
     }
     void softmax_rows(const DeviceBuffer& x, DeviceBuffer& y, int rows, int n) override {
+        bind();
         softmax_rows_kernel<<<rows, kBlock, 0, stream_>>>((const float*)x.cuda_buf, (float*)y.cuda_buf, rows, n);
         check(cudaGetLastError(), "softmax_rows launch");
     }
     void attn_vsum_mh(const DeviceBuffer& probs, const DeviceBuffer& vc, DeviceBuffer& out, int n_head, int hpk,
                      int head_dim, int n_kv, int kv_stride) override {
+        bind();
         dim3 grid(head_dim, n_head);
         attn_vsum_mh_kernel<<<grid, kBlock, 0, stream_>>>((const float*)probs.cuda_buf, (const float*)vc.cuda_buf, (float*)out.cuda_buf,
                                                          n_head, hpk, head_dim, n_kv, kv_stride);
@@ -434,18 +463,27 @@ public:
     }
     void copy(const DeviceBuffer& dst, size_t doff,
               const DeviceBuffer& src, size_t soff, size_t n) override {
+        bind();
         if (n == 0) return;
         check(cudaMemcpyAsync((uint8_t*)dst.cuda_buf + doff, (uint8_t*)src.cuda_buf + soff, n, cudaMemcpyDeviceToDevice, stream_), "copy D2D");
     }
 
     // All weights are uploaded resident in pack_weights; any range is resident.
     bool set_resident(WeightMatrix& w, int r0, int r1, std::string&) override {
+        bind();
         w.resident_row0 = r0; w.resident_rows = r1 - r0;
         return true;
     }
-    bool prepare_streaming(WeightMatrix&, std::string&) override { return true; }
+    bool prepare_streaming(WeightMatrix&, std::string&) override {
+        bind(); return true; }
 };
 
-std::unique_ptr<Device> make_cuda_device() { return std::make_unique<CudaDevice>(); }
+std::unique_ptr<Device> make_cuda_device(int dev_index) { return std::make_unique<CudaDevice>(dev_index); }
+int cuda_device_count() { int n = 0; cudaGetDeviceCount(&n); return n; }
+std::string cuda_device_name(int dev_index) {
+    cudaDeviceProp p;
+    if (cudaGetDeviceProperties(&p, dev_index) != cudaSuccess) return "unknown";
+    return std::string(p.name) + " sm_" + std::to_string(p.major) + std::to_string(p.minor);
+}
 
 }  // namespace nw

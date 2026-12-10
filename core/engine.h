@@ -265,6 +265,8 @@ struct Device {
 
 std::unique_ptr<Device> make_cpu_device();
 std::unique_ptr<Device> make_gl_device(std::string & err);
-std::unique_ptr<Device> make_cuda_device();
+std::unique_ptr<Device> make_cuda_device(int dev_index = 0);
+int cuda_device_count();
+std::string cuda_device_name(int dev_index);
 
 }  // namespace nw
