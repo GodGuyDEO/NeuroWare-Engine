@@ -112,6 +112,7 @@ struct DeviceBuffer {
     size_t size = 0;
     std::vector<uint8_t> host;   // CpuDevice
     uint32_t bo = 0;             // GlDevice
+    void* cuda_buf = nullptr;    // CudaDevice (device pointer, bytes)
 };
 
 // A weight matrix in whatever form the device likes.
@@ -264,5 +265,6 @@ struct Device {
 
 std::unique_ptr<Device> make_cpu_device();
 std::unique_ptr<Device> make_gl_device(std::string & err);
+std::unique_ptr<Device> make_cuda_device();
 
 }  // namespace nw
