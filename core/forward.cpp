@@ -388,7 +388,7 @@ bool Forward::load_lfm3(int mp, std::string & err) {
             if (!L.attn_q || !L.attn_k || !L.attn_v || !L.attn_output ||
                 !L.q_norm || !L.k_norm || !L.attn_gate) { err = "missing attention tensors in " + p; return false; }
             L.rope_theta = (L.layer_type == 1) ? rope_base : rope_base_swa;
-            L.rope_dim = (L.layer_type == 1) ? head_dim / 2 : head_dim;
+            L.rope_dim = head_dim;
         }
         if (!L.attn_norm || !L.ffn_norm || !L.post_attn_norm || !L.post_ffn_norm ||
             !L.ffn_gate || !L.ffn_up || !L.ffn_down) { err = "missing norms/FFN tensors in " + p; return false; }
@@ -949,6 +949,25 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                     fwrite(aoh2.data(), sizeof(float), aoh2.size(), fa);
                     fwrite(dn2.data(), sizeof(float), dn2.size(), fa);
                     fclose(fa);
+                    // q/k/v after RoPE (last position) + KV cache (position-major slab)
+                    int kvdim = n_kv_head * head_dim;
+                    int nv = L.kvt_valid();
+                    std::vector<float> qb2(n_head * head_dim), kb2(kvdim), vb2(kvdim);
+                    dev.get(*qb, qb2.data(), 0, qb2.size()*4);
+                    dev.get(*kb, kb2.data(), 0, kb2.size()*4);
+                    dev.get(*vb, vb2.data(), 0, vb2.size()*4);
+                    std::vector<float> kc(nv*kvdim), vc(nv*kvdim);
+                    dev.get(*L.k_slab, kc.data(), 0, kc.size()*4);
+                    dev.get(*L.v_slab, vc.data(), 0, vc.size()*4);
+                    FILE* fq = fopen("/tmp/engine_qkv.bin","wb");
+                    fwrite(qb2.data(), sizeof(float), qb2.size(), fq);
+                    fwrite(kb2.data(), sizeof(float), kb2.size(), fq);
+                    fwrite(vb2.data(), sizeof(float), vb2.size(), fq);
+                    fwrite(kc.data(), sizeof(float), kc.size(), fq);
+                    fwrite(vc.data(), sizeof(float), vc.size(), fq);
+                    fclose(fq);
+                    fprintf(stderr, "[attn2] qb=%zu kb=%zu vb=%zu kc=%zu vc=%zu nv=%d\n",
+                        qb2.size(), kb2.size(), vb2.size(), kc.size(), vc.size(), nv);
                 }
                 dev.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
                 dev.add(*xb, *sub_norm, *xb, n_embd);
