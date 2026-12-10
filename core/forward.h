@@ -379,7 +379,24 @@ struct Forward {
         }
     } scr;
     std::vector<Layer> layers;
+    // Multi-GPU pipeline: the primary device is `dev`/scratch `scr` (index 0);
+    // extras in extra_devs_ (index 1..) each carry their own scratch. layer_dev_
+    // maps each layer to a device index; the run routes each layer to its device
+    // and hands the hidden state between devices at shard boundaries.
+    std::vector<std::unique_ptr<Device>> extra_devs_;
+    std::vector<int> layer_dev_;              // per-layer device index (0 = primary)
+    std::vector<std::unique_ptr<Scratch>> extra_scr_;
+    bool pipeline_ = false;
+    Device* layer_device(int li) const {
+        const int g = layer_dev_.empty() ? 0 : layer_dev_[size_t(li)];
+        return g == 0 ? const_cast<Device*>(&dev) : extra_devs_[size_t(g - 1)].get();
+    }
+    Scratch& layer_scratch(int li) {
+        const int g = layer_dev_.empty() ? 0 : layer_dev_[size_t(li)];
+        return g == 0 ? scr : *extra_scr_[size_t(g - 1)];
+    }
     Forward(Device & d, const Gguf & g) : dev(d), gguf(g) {}
+    void setup_pipeline(std::vector<std::unique_ptr<Device>> extras, const std::vector<int>& layer_dev);
     bool load(int max_pos, std::string & err);
     bool forward(const std::vector<int> & tokens, std::vector<float> & logits, std::string & err);
     bool prefill(const std::vector<int> & prompt, std::vector<float> * logits, std::string & err);

@@ -310,49 +310,54 @@ bool Forward::load_lfm3(int mp, std::string & err) {
     gguf.meta_f32(a + ".rope.freq_base_swa", &rope_base_swa);
     if (rope_base_swa == 0.0f) rope_base_swa = 10000.0f;
 
-    auto load_w = [&](const std::string & name) -> std::unique_ptr<WeightMatrix> {
+    auto load_w = [&](Device& d, const std::string & name) -> std::unique_ptr<WeightMatrix> {
         const TensorInfo * t = gguf.find(name);
         if (!t) { err = "missing tensor " + name; return nullptr; }
-        auto w = dev.pack_weights(t->type, gguf.data(*t), int(t->dims[0]), int(t->dims[1]), err);
+        auto w = d.pack_weights(t->type, gguf.data(*t), int(t->dims[0]), int(t->dims[1]), err);
         if (!w) return nullptr;
-        if (!dev.set_resident(*w, 0, w->N, err)) return nullptr;
+        if (!d.set_resident(*w, 0, w->N, err)) return nullptr;
         return w;
     };
-    auto load_vec = [&](const std::string & name) -> std::unique_ptr<DeviceBuffer> {
+    auto load_vec = [&](Device& d, const std::string & name) -> std::unique_ptr<DeviceBuffer> {
         const TensorInfo * t = gguf.find(name);
         if (!t) { err = "missing tensor " + name; return nullptr; }
-        auto b = dev.alloc(size_t(t->dims[0]) * 4);
+        auto b = d.alloc(size_t(t->dims[0]) * 4);
         if (!b) { err = "alloc " + name; return nullptr; }
-        dev.set(*b, gguf.data(*t), 0, size_t(t->dims[0]) * 4);
+        d.set(*b, gguf.data(*t), 0, size_t(t->dims[0]) * 4);
         return b;
     };
 
-    token_embd = load_w("token_embd.weight");
+    token_embd = load_w(dev, "token_embd.weight");
     if (!token_embd) return false;
     n_vocab = token_embd->N;
-    output_w = gguf.find("output.weight") ? load_w("output.weight") : nullptr;
+    output_w = gguf.find("output.weight") ? load_w(dev, "output.weight") : nullptr;
     tied_output_ = (output_w == nullptr);
-    output_norm = load_vec("output_norm.weight");
+    output_norm = load_vec(dev, "output_norm.weight");
     if (!output_norm) { err = "missing output_norm.weight"; return false; }
-    embedding_norm = gguf.find("embedding_norm.weight") ? load_vec("embedding_norm.weight") : nullptr;
+    embedding_norm = gguf.find("embedding_norm.weight") ? load_vec(dev, "embedding_norm.weight") : nullptr;
 
     layers.resize(size_t(n_layer));
+    // Default every layer to the primary device (single-device / no setup_pipeline).
+    // setup_pipeline(extras, layer_dev) BEFORE load supplies the real per-layer
+    // placement; this keeps the single-device path on dev/scr with no handoff.
+    if (layer_dev_.empty()) layer_dev_.assign(n_layer, 0);
     const int win_override = getenv("NW_LFM3_WINDOW") ? atoi(getenv("NW_LFM3_WINDOW")) : -1;
     for (int i = 0; i < n_layer; i++) {
         const std::string p = "blk." + std::to_string(i) + ".";
         Layer & L = layers[size_t(i)];
-        L.attn_norm = load_vec(p + "attn_norm.weight");
-        L.ffn_norm = load_vec(p + "ffn_norm.weight");
-        L.post_attn_norm = load_vec(p + "post_attention_norm.weight");
-        L.post_ffn_norm = load_vec(p + "post_ffw_norm.weight");
-        L.ffn_gate = load_w(p + "ffn_gate.weight");
-        L.ffn_up = load_w(p + "ffn_up.weight");
-        L.ffn_down = load_w(p + "ffn_down.weight");
+        Device& ld = *layer_device(i);   // the device this layer runs on
+        L.attn_norm = load_vec(ld, p + "attn_norm.weight");
+        L.ffn_norm = load_vec(ld, p + "ffn_norm.weight");
+        L.post_attn_norm = load_vec(ld, p + "post_attention_norm.weight");
+        L.post_ffn_norm = load_vec(ld, p + "post_ffw_norm.weight");
+        L.ffn_gate = load_w(ld, p + "ffn_gate.weight");
+        L.ffn_up = load_w(ld, p + "ffn_up.weight");
+        L.ffn_down = load_w(ld, p + "ffn_down.weight");
         const bool is_conv = !gguf.find(p + "attn_q.weight") && gguf.find(p + "shortconv.conv.weight");
         if (is_conv) {
             L.layer_type = 0;
-            L.conv_in_proj = load_w(p + "shortconv.in_proj.weight");
-            L.conv_out_proj = load_w(p + "shortconv.out_proj.weight");
+            L.conv_in_proj = load_w(ld, p + "shortconv.in_proj.weight");
+            L.conv_out_proj = load_w(ld, p + "shortconv.out_proj.weight");
             const TensorInfo * tc = gguf.find(p + "shortconv.conv.weight");
             if (!tc) { err = "missing shortconv.conv.weight in " + p; return false; }
             // The GGUF stores the depthwise kernel as [K][hidden] (ne0=K, ne1=hidden),
@@ -378,13 +383,13 @@ bool Forward::load_lfm3(int mp, std::string & err) {
             // layer 2 mod 4 and sliding attention is 0 mod 4. If a variant ships
             // layer_types in metadata, read that instead of assuming this pattern.
             L.layer_type = (i % 4 == 2) ? 1 : 2;
-            L.attn_q = load_w(p + "attn_q.weight");
-            L.attn_k = load_w(p + "attn_k.weight");
-            L.attn_v = load_w(p + "attn_v.weight");
-            L.attn_output = load_w(p + "attn_output.weight");
-            L.q_norm = load_vec(p + "attn_q_norm.weight");
-            L.k_norm = load_vec(p + "attn_k_norm.weight");
-            L.attn_gate = load_w(p + "attn_gate.weight");
+            L.attn_q = load_w(ld, p + "attn_q.weight");
+            L.attn_k = load_w(ld, p + "attn_k.weight");
+            L.attn_v = load_w(ld, p + "attn_v.weight");
+            L.attn_output = load_w(ld, p + "attn_output.weight");
+            L.q_norm = load_vec(ld, p + "attn_q_norm.weight");
+            L.k_norm = load_vec(ld, p + "attn_k_norm.weight");
+            L.attn_gate = load_w(ld, p + "attn_gate.weight");
             if (!L.attn_q || !L.attn_k || !L.attn_v || !L.attn_output ||
                 !L.q_norm || !L.k_norm || !L.attn_gate) { err = "missing attention tensors in " + p; return false; }
             L.rope_theta = (L.layer_type == 1) ? rope_base : rope_base_swa;
@@ -398,12 +403,12 @@ bool Forward::load_lfm3(int mp, std::string & err) {
         const size_t kv_b = size_t(L.kv_dim) * 4;
         const int slab_len = (win > 0) ? win : max_pos;
         const size_t win_b = size_t(slab_len) * kv_b;
-        L.k_slab = dev.alloc(win_b);
-        L.v_slab = dev.alloc(win_b);
-        L.shift_k = dev.alloc(win_b);
-        L.shift_v = dev.alloc(win_b);
-        L.host_k = dev.alloc(size_t(max_pos) * kv_b);
-        L.host_v = dev.alloc(size_t(max_pos) * kv_b);
+        L.k_slab = ld.alloc(win_b);
+        L.v_slab = ld.alloc(win_b);
+        L.shift_k = ld.alloc(win_b);
+        L.shift_v = ld.alloc(win_b);
+        L.host_k = ld.alloc(size_t(max_pos) * kv_b);
+        L.host_v = ld.alloc(size_t(max_pos) * kv_b);
         if (!L.k_slab || !L.v_slab || !L.shift_k || !L.shift_v || !L.host_k || !L.host_v) {
             err = "KV tier slab allocation failed (lfm3)";
             return false;
@@ -411,7 +416,7 @@ bool Forward::load_lfm3(int mp, std::string & err) {
         L.block_mode = false;
         L.block_size = 0;
         L.kvt_reset();
-        L.dev = &dev;
+        L.dev = &ld;
     }
 
     scr.xb = dev.alloc(size_t(n_embd) * 4);
@@ -437,7 +442,39 @@ bool Forward::load_lfm3(int mp, std::string & err) {
         err = "scratch alloc failed (lfm3)";
         return false;
     }
+    // Per-extra-device scratch for the pipeline (same sizes as the primary).
+    for (size_t i = 0; i < extra_devs_.size(); i++) {
+        auto s = std::make_unique<Scratch>();
+        Device& d = *extra_devs_[i];
+        s->xb = d.alloc(size_t(n_embd) * 4);
+        s->xnb = d.alloc(size_t(n_embd) * 4);
+        s->qb = d.alloc(size_t(n_head) * size_t(head_dim) * 4);
+        s->kb = d.alloc(size_t(n_kv_head) * size_t(head_dim) * 4);
+        s->vb = d.alloc(size_t(n_kv_head) * size_t(head_dim) * 4);
+        s->attn_out = d.alloc(size_t(n_head) * size_t(head_dim) * 4);
+        s->gate = d.alloc(size_t(n_ffn) * 4);
+        s->up = d.alloc(size_t(n_ffn) * 4);
+        s->gate_s = d.alloc(size_t(n_ffn) * 4);
+        s->mlp_mid = d.alloc(size_t(n_ffn) * 4);
+        s->down = d.alloc(size_t(n_embd) * 4);
+        s->moe_out = d.alloc(size_t(n_embd) * 4);
+        s->smh_b = d.alloc(size_t(n_head) * size_t(max_pos) * 4);
+        s->pmh_b = d.alloc(size_t(n_head) * size_t(max_pos) * 4);
+        s->logits_b = d.alloc(size_t(n_vocab) * 4);
+        s->sub_norm = d.alloc(size_t(n_embd) * 4);
+        s->gate_vec = d.alloc(size_t(n_head) * 4);
+        s->cx = d.alloc(size_t(3 * n_embd) * 4);
+        s->cy = d.alloc(size_t(n_embd) * 4);
+        if (!s->ok()) { err = "pipeline scratch alloc failed"; return false; }
+        extra_scr_[i] = std::move(s);
+    }
     return true;
+}
+
+void Forward::setup_pipeline(std::vector<std::unique_ptr<Device>> extras, const std::vector<int>& layer_dev) {
+    extra_devs_ = std::move(extras);
+    layer_dev_ = layer_dev;
+    pipeline_ = !extra_devs_.empty();
 }
 
 bool Forward::moe_block(const Layer & L, const DeviceBuffer & xnb, DeviceBuffer & out,
@@ -810,64 +847,72 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
     const int heads_per_kv = n_head / n_kv_head;
     const float scale = 1.0f / std::sqrt(float(head_dim));
     const size_t ne = size_t(n_embd);
-    DeviceBuffer * xb = scr.xb.get();
-    DeviceBuffer * xnb = scr.xnb.get();
-    DeviceBuffer * qb = scr.qb.get();
-    DeviceBuffer * kb = scr.kb.get();
-    DeviceBuffer * vb = scr.vb.get();
-    DeviceBuffer * attn_out = scr.attn_out.get();
-    DeviceBuffer * gate = scr.gate.get();
-    DeviceBuffer * up = scr.up.get();
-    DeviceBuffer * mlp_mid = scr.mlp_mid.get();
-    DeviceBuffer * down = scr.down.get();
-    DeviceBuffer * smh_b = scr.smh_b.get();
-    DeviceBuffer * pmh_b = scr.pmh_b.get();
-    DeviceBuffer * logits_b = scr.logits_b.get();
-    DeviceBuffer * sub_norm = scr.sub_norm.get();
-    DeviceBuffer * gate_vec = scr.gate_vec.get();
-    DeviceBuffer * cx = scr.cx.get();
-    DeviceBuffer * cy = scr.cy.get();
+    // device 0 (primary) scratch for the embedding + final (globals live there).
+    // Middle/last layers route to their own device via layer_device/layer_scratch
+    // with a hidden-state handoff at shard boundaries.
+    DeviceBuffer * xb0 = scr.xb.get();
+    DeviceBuffer * xnb0 = scr.xnb.get();
+    DeviceBuffer * logits_b0 = scr.logits_b.get();
     const size_t emb_row = row_bytes(token_embd->type, token_embd->K);
     std::vector<float> cxh(size_t(3) * n_embd);
     std::vector<float> cyh(ne);
     std::vector<float> aoh(size_t(n_head) * head_dim);
     std::vector<float> gvec(static_cast<size_t>(n_head));
-    // per-layer hidden-state dump (NW_DUMP_HID=1): residual stream after embedding
-    // and after every layer, for the last token only. 25 * n_embd floats, matching
-    // HF output_hidden_states ([emb] + one per layer).
+    std::vector<float> bounce(ne);   // host staging for the hidden handoff
     std::vector<float> hid_all;
     const bool dump_hid = getenv("NW_DUMP_HID") != nullptr;
     const bool dump_conv = getenv("NW_DUMP_CONV") != nullptr;
-    auto dump_layer = [&]() { if (dump_hid) { std::vector<float> hb(ne); dev.get(*xb, hb.data(), 0, ne * 4); hid_all.insert(hid_all.end(), hb.begin(), hb.end()); } };
+    auto dump_layer = [&](Device& d, DeviceBuffer& xbv) { if (dump_hid) { std::vector<float> hb(ne); d.get(xbv, hb.data(), 0, ne * 4); hid_all.insert(hid_all.end(), hb.begin(), hb.end()); } };
     for (size_t i = 0; i < tokens.size(); i++) {
         const int pos = start_pos + int(i);
         const int tok = tokens[i];
         if (tok < 0 || tok >= n_vocab) { err = "token out of range"; return false; }
-        // embed into xnb, apply the embedding norm into xb (the stream)
+        // embed on device 0 (primary) into xb0/xnb0 (token_embd/embedding_norm are on device 0)
         {
             const uint8_t * row = token_embd->native + size_t(tok) * emb_row;
             std::vector<float> e(ne);
             for (int d = 0; d < n_embd; d++) e[size_t(d)] = dequant_element(row, d, token_embd->type);
             if (embedding_norm) {
-                dev.set(*xnb, e.data(), 0, xnb->size);
-                dev.rmsnorm(*xnb, *embedding_norm, *xb, n_embd, rms_eps);
+                dev.set(*xnb0, e.data(), 0, xnb0->size);
+                dev.rmsnorm(*xnb0, *embedding_norm, *xb0, n_embd, rms_eps);
             } else {
-                dev.set(*xb, e.data(), 0, xb->size);
+                dev.set(*xb0, e.data(), 0, xb0->size);
             }
             if (dump_hid && i == (int)tokens.size() - 1) {
-                // layer 0 = raw embedding, matching HF hidden_states[0];
-                // the per-layer dump_layer() below emits the residual after each block.
                 hid_all.insert(hid_all.end(), e.begin(), e.end());
             }
         }
         for (int li = 0; li < n_layer; li++) {
             Layer & L = layers[size_t(li)];
+            Device& d = *layer_device(li);
+            Scratch& s = layer_scratch(li);
+            DeviceBuffer * xb = s.xb.get();
+            DeviceBuffer * xnb = s.xnb.get();
+            DeviceBuffer * qb = s.qb.get();
+            DeviceBuffer * kb = s.kb.get();
+            DeviceBuffer * vb = s.vb.get();
+            DeviceBuffer * attn_out = s.attn_out.get();
+            DeviceBuffer * gate = s.gate.get();
+            DeviceBuffer * up = s.up.get();
+            DeviceBuffer * mlp_mid = s.mlp_mid.get();
+            DeviceBuffer * down = s.down.get();
+            DeviceBuffer * smh_b = s.smh_b.get();
+            DeviceBuffer * pmh_b = s.pmh_b.get();
+            DeviceBuffer * sub_norm = s.sub_norm.get();
+            DeviceBuffer * gate_vec = s.gate_vec.get();
+            DeviceBuffer * cx = s.cx.get();
+            DeviceBuffer * cy = s.cy.get();
+            // hidden handoff across a shard boundary (prev layer's device xb -> this layer's device xb)
+            if (li > 0 && layer_dev_[size_t(li)] != layer_dev_[size_t(li - 1)]) {
+                layer_device(li - 1)->get(*layer_scratch(li - 1).xb, bounce.data(), 0, ne * 4);
+                d.set(*xb, bounce.data(), 0, ne * 4);
+            }
             if (L.layer_type == 0) {
                 // shortconv: operator norm -> in_proj -> host causal conv over the
                 // (K-1) ring state -> C*out -> out_proj -> post norm -> residual
-                dev.rmsnorm(*xb, *L.attn_norm, *xnb, n_embd, rms_eps);
-                dev.gemv_all(*L.conv_in_proj, *xnb, *cx);
-                dev.get(*cx, cxh.data(), 0, cx->size);
+                d.rmsnorm(*xb, *L.attn_norm, *xnb, n_embd, rms_eps);
+                d.gemv_all(*L.conv_in_proj, *xnb, *cx);
+                d.get(*cx, cxh.data(), 0, cx->size);
                 const int K = L.conv_k;
                 const int hidden = n_embd;
                 for (int h = 0; h < hidden; h++) {
@@ -876,39 +921,38 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                     const float x = cxh[size_t(2 * hidden + h)];
                     const float gated = b * x;
                     float acc = 0.0f;
-                    float * s = &L.conv_state[size_t(h) * (K - 1)];
+                    float * st = &L.conv_state[size_t(h) * (K - 1)];
                     for (int j = 0; j < K; j++) {
-                        const float xj = (j < K - 1) ? s[j] : gated;
+                        const float xj = (j < K - 1) ? st[j] : gated;
                         const float wk = (L.conv_layout == 0)
                             ? L.conv_host[size_t(h) * K + j]
                             : L.conv_host[size_t(j) * hidden + h];
                         acc += wk * xj;
                     }
                     cyh[size_t(h)] = c * acc;
-                    for (int j = 0; j < K - 2; j++) s[j] = s[j + 1];
-                    s[K - 2] = gated;
+                    for (int j = 0; j < K - 2; j++) st[j] = st[j + 1];
+                    st[K - 2] = gated;
                 }
-                dev.set(*cy, cyh.data(), 0, cy->size);
+                d.set(*cy, cyh.data(), 0, cy->size);
                 if (dump_conv && li == 0 && i == (int)tokens.size()-1) {
-                    std::vector<float> cydv(ne); dev.get(*cy, cydv.data(), 0, ne);
+                    std::vector<float> cydv(ne); d.get(*cy, cydv.data(), 0, ne);
                     FILE *cd = fopen("/tmp/engine_cy_dev.bin","wb");
                     if (cd) { fwrite(cydv.data(), sizeof(float), ne, cd); fclose(cd); }
                 }
-                dev.gemv_all(*L.conv_out_proj, *cy, *down);
-                dev.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
-                dev.add(*xb, *sub_norm, *xb, n_embd);
+                d.gemv_all(*L.conv_out_proj, *cy, *down);
+                d.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
+                d.add(*xb, *sub_norm, *xb, n_embd);
                 if (dump_conv && li == 0 && i == (int)tokens.size()-1) {
                     std::vector<float> sb(ne), xb1v(ne), dh(ne);
-                    dev.get(*sub_norm, sb.data(), 0, ne * 4);
-                    dev.get(*xb, xb1v.data(), 0, ne * 4);
-                    dev.get(*down, dh.data(), 0, ne * 4);
+                    d.get(*sub_norm, sb.data(), 0, ne * 4);
+                    d.get(*xb, xb1v.data(), 0, ne * 4);
+                    d.get(*down, dh.data(), 0, ne * 4);
                     FILE *co = fopen("/tmp/engine_conv0.bin","wb");
                     if (co) { fwrite(sb.data(), sizeof(float), ne, co); fwrite(xb1v.data(), sizeof(float), ne, co); fclose(co); }
                     FILE *cb = fopen("/tmp/engine_conv0b.bin","wb");
                     if (cb) { fwrite(cxh.data(), sizeof(float), 3*ne, cb); fwrite(cyh.data(), sizeof(float), ne, cb); fwrite(dh.data(), sizeof(float), ne, cb); fclose(cb); }
-                    // read device cy back with the correct BYTE count (ne floats = ne*4 bytes), and dump out_proj K/N
                     {
-                        std::vector<float> cydv(ne); dev.get(*cy, cydv.data(), 0, ne*4);
+                        std::vector<float> cydv(ne); d.get(*cy, cydv.data(), 0, ne*4);
                         FILE *cd2 = fopen("/tmp/engine_cy_dev2.bin","wb");
                         if (cd2) { fwrite(cydv.data(), sizeof(float), ne, cd2); fclose(cd2); }
                         FILE *kn = fopen("/tmp/engine_outproj_kn.bin","wb");
@@ -918,47 +962,46 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
             } else {
                 // gated attention: norm -> qkv -> QK norm -> per-layer RoPE -> KV
                 // -> attention -> per-head sigmoid gate -> o_proj -> post norm -> residual
-                dev.rmsnorm(*xb, *L.attn_norm, *xnb, n_embd, rms_eps);
-                dev.gemv_all(*L.attn_q, *xnb, *qb);
-                dev.gemv_all(*L.attn_k, *xnb, *kb);
-                dev.gemv_all(*L.attn_v, *xnb, *vb);
-                qk_norm(*qb, *L.q_norm, n_head, head_dim, rms_eps);
-                qk_norm(*kb, *L.k_norm, n_kv_head, head_dim, rms_eps);
-                dev.rope(*qb, n_head, L.rope_dim, pos, L.rope_theta);
-                dev.rope(*kb, n_kv_head, L.rope_dim, pos, L.rope_theta);
+                d.rmsnorm(*xb, *L.attn_norm, *xnb, n_embd, rms_eps);
+                d.gemv_all(*L.attn_q, *xnb, *qb);
+                d.gemv_all(*L.attn_k, *xnb, *kb);
+                d.gemv_all(*L.attn_v, *xnb, *vb);
+                d.qk_norm(*qb, *L.q_norm, n_head, head_dim, rms_eps);
+                d.qk_norm(*kb, *L.k_norm, n_kv_head, head_dim, rms_eps);
+                d.rope(*qb, n_head, L.rope_dim, pos, L.rope_theta);
+                d.rope(*kb, n_kv_head, L.rope_dim, pos, L.rope_theta);
                 L.kvt_advance(*kb, *vb);
                 const int n_kv = L.kvt_valid();
-                dev.attn_scores_mh(*qb, *L.k_slab, *smh_b, n_head, heads_per_kv, head_dim, n_kv, L.kv_dim, scale);
-                dev.softmax_rows(*smh_b, *pmh_b, n_head, n_kv);
-                dev.attn_vsum_mh(*pmh_b, *L.v_slab, *attn_out, n_head, heads_per_kv, head_dim, n_kv, L.kv_dim);
+                d.attn_scores_mh(*qb, *L.k_slab, *smh_b, n_head, heads_per_kv, head_dim, n_kv, L.kv_dim, scale);
+                d.softmax_rows(*smh_b, *pmh_b, n_head, n_kv);
+                d.attn_vsum_mh(*pmh_b, *L.v_slab, *attn_out, n_head, heads_per_kv, head_dim, n_kv, L.kv_dim);
                 // per-head sigmoid gate from the normed input, applied before o_proj
-                dev.gemv_all(*L.attn_gate, *xnb, *gate_vec);
-                dev.get(*attn_out, aoh.data(), 0, attn_out->size);
-                dev.get(*gate_vec, gvec.data(), 0, gate_vec->size);
+                d.gemv_all(*L.attn_gate, *xnb, *gate_vec);
+                d.get(*attn_out, aoh.data(), 0, attn_out->size);
+                d.get(*gate_vec, gvec.data(), 0, gate_vec->size);
                 for (int h = 0; h < n_head; h++) {
                     const float g = 1.0f / (1.0f + std::exp(-gvec[size_t(h)]));
-                    for (int d = 0; d < head_dim; d++) aoh[size_t(h) * head_dim + d] *= g;
+                    for (int dd = 0; dd < head_dim; dd++) aoh[size_t(h) * head_dim + dd] *= g;
                 }
-                dev.set(*attn_out, aoh.data(), 0, attn_out->size);
-                dev.gemv_all(*L.attn_output, *attn_out, *down);
+                d.set(*attn_out, aoh.data(), 0, attn_out->size);
+                d.gemv_all(*L.attn_output, *attn_out, *down);
                 if (li == 2 && pos == (int)tokens.size() - 1 && getenv("NW_DUMP_ATTN")) {
                     std::vector<float> aoh2(n_head * head_dim), dn2(n_embd);
-                    dev.get(*attn_out, aoh2.data(), 0, aoh2.size()*4);
-                    dev.get(*down, dn2.data(), 0, dn2.size()*4);
+                    d.get(*attn_out, aoh2.data(), 0, aoh2.size()*4);
+                    d.get(*down, dn2.data(), 0, dn2.size()*4);
                     FILE* fa = fopen("/tmp/engine_attn2.bin","wb");
                     fwrite(aoh2.data(), sizeof(float), aoh2.size(), fa);
                     fwrite(dn2.data(), sizeof(float), dn2.size(), fa);
                     fclose(fa);
-                    // q/k/v after RoPE (last position) + KV cache (position-major slab)
                     int kvdim = n_kv_head * head_dim;
                     int nv = L.kvt_valid();
                     std::vector<float> qb2(n_head * head_dim), kb2(kvdim), vb2(kvdim);
-                    dev.get(*qb, qb2.data(), 0, qb2.size()*4);
-                    dev.get(*kb, kb2.data(), 0, kb2.size()*4);
-                    dev.get(*vb, vb2.data(), 0, vb2.size()*4);
+                    d.get(*qb, qb2.data(), 0, qb2.size()*4);
+                    d.get(*kb, kb2.data(), 0, kb2.size()*4);
+                    d.get(*vb, vb2.data(), 0, vb2.size()*4);
                     std::vector<float> kc(nv*kvdim), vc(nv*kvdim);
-                    dev.get(*L.k_slab, kc.data(), 0, kc.size()*4);
-                    dev.get(*L.v_slab, vc.data(), 0, vc.size()*4);
+                    d.get(*L.k_slab, kc.data(), 0, kc.size()*4);
+                    d.get(*L.v_slab, vc.data(), 0, vc.size()*4);
                     FILE* fq = fopen("/tmp/engine_qkv.bin","wb");
                     fwrite(qb2.data(), sizeof(float), qb2.size(), fq);
                     fwrite(kb2.data(), sizeof(float), kb2.size(), fq);
@@ -969,26 +1012,32 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                     fprintf(stderr, "[attn2] qb=%zu kb=%zu vb=%zu kc=%zu vc=%zu nv=%d\n",
                         qb2.size(), kb2.size(), vb2.size(), kc.size(), vc.size(), nv);
                 }
-                dev.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
-                dev.add(*xb, *sub_norm, *xb, n_embd);
+                d.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
+                d.add(*xb, *sub_norm, *xb, n_embd);
             }
             // FFN (dense, both block types), post-FFN norm + residual
-            dev.rmsnorm(*xb, *L.ffn_norm, *xnb, n_embd, rms_eps);
-            dev.gemv_all(*L.ffn_gate, *xnb, *gate);
-            dev.gemv_all(*L.ffn_up, *xnb, *up);
-            dev.silu_mul(*gate, *up, *mlp_mid, n_ffn);
-            dev.gemv_all(*L.ffn_down, *mlp_mid, *down);
-            dev.rmsnorm(*down, *L.post_ffn_norm, *sub_norm, n_embd, rms_eps);
-            dev.add(*xb, *sub_norm, *xb, n_embd);
-            if (dump_hid && i == (int)tokens.size() - 1) dump_layer();
+            d.rmsnorm(*xb, *L.ffn_norm, *xnb, n_embd, rms_eps);
+            d.gemv_all(*L.ffn_gate, *xnb, *gate);
+            d.gemv_all(*L.ffn_up, *xnb, *up);
+            d.silu_mul(*gate, *up, *mlp_mid, n_ffn);
+            d.gemv_all(*L.ffn_down, *mlp_mid, *down);
+            d.rmsnorm(*down, *L.post_ffn_norm, *sub_norm, n_embd, rms_eps);
+            d.add(*xb, *sub_norm, *xb, n_embd);
+            if (dump_hid && i == (int)tokens.size() - 1) dump_layer(d, *xb);
         }
         if (dump_hid) { const char *hp = getenv("NW_DUMP_HID_FILE") ? getenv("NW_DUMP_HID_FILE") : "/tmp/engine_hid.bin"; FILE *o = fopen(hp, "wb"); if (o) { fwrite(hid_all.data(), sizeof(float), hid_all.size(), o); fclose(o); } }
         if (i + 1 == tokens.size() && logits) {
-            dev.rmsnorm(*xb, *output_norm, *xnb, n_embd, rms_eps);
+            // final on device 0 (primary); bring the hidden back to device 0 scratch
+            // if the last layer lives on another device.
+            if (!layer_dev_.empty() && layer_dev_[size_t(n_layer - 1)] != 0) {
+                layer_device(n_layer - 1)->get(*layer_scratch(n_layer - 1).xb, bounce.data(), 0, ne * 4);
+                dev.set(*xb0, bounce.data(), 0, ne * 4);
+            }
+            dev.rmsnorm(*xb0, *output_norm, *xnb0, n_embd, rms_eps);
             const WeightMatrix & out_w = tied_output_ ? *token_embd : *output_w;
-            dev.gemv_all(out_w, *xnb, *logits_b);
+            dev.gemv_all(out_w, *xnb0, *logits_b0);
             logits->resize(size_t(n_vocab));
-            dev.get(*logits_b, logits->data(), 0, logits_b->size);
+            dev.get(*logits_b0, logits->data(), 0, logits_b0->size);
         }
     }
     return true;
