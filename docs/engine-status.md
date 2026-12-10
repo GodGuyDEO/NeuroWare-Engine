@@ -196,3 +196,19 @@ Maxwell is above the floor and shares the texture path but no Maxwell host is
 attached, so it remains documented, not runtime-tested. The parked performance
 gate stands: correct but not faster than CPU for a tiny model on this 1.07 GHz
 host; on the 2080 Ti the texture path is 25–45x slower than compute.
+
+## CUDA backend (2026-12-10)
+
+A CUDA device path now exists alongside CPU/GL for LFM3: `core/cuda_device.cu`
+(`CudaDevice`, dequantized-fp32 resident weights) + `make_cuda_device()` in
+`engine.h`. Build/run: `sh core/build.sh --cuda <model.gguf> <ctx> <tok...>`
+(nvcc `-arch=sm_75`, `CUDA_LIB` for cudart); `--all` builds it too (guarded on
+nvcc). `core/test_cuda_logits.cpp` runs the forward on CPU and CUDA and prints
+cos/maxdiff/top1 with a PASS/FAIL exit — the device-agreement gate. Validated
+cos 1.0000000000 / top1 match at L=1/16/64, and vs the HF oracle at L=64/424
+(cos ~0.9999998, top1 match). Fixed along the way: the base `silu_mul` default
+aliases `out` as both input and output, which the CUDA elementwise `mul`
+misread (block-0 hid1 diverged) — `CudaDevice::silu_mul` is now a fused
+non-aliased kernel. Known limits: single-device (no multi-GPU pooling yet),
+fp32 dequantized weights resident (not native-quant GEMV), and it must clear
+the HF oracle, not just CPU agreement.

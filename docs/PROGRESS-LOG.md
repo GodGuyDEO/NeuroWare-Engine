@@ -165,3 +165,23 @@ now strips the leading BOS (from `tokenizer.ggml.bos_token_id`) and compares
 `decode(content) == prompt` plus `encode(decode(content)) == ids`. LFM3 and
 qwen2.5 both report exact; the check is now a true id round-trip, not a string
 equality.
+
+## 2026-12-10 — CUDA backend: LFM3 forward on NVIDIA sm_75
+
+Added `core/cuda_device.cu` (`CudaDevice`: gemv/gemv_acc over dequantized fp32
+resident weights, rmsnorm, qk_norm, softmax/softmax_rows, silu/mul/silu_mul,
+rope, attention, copy/set/get) + `make_cuda_device()` in `engine.h`. Built and
+validated the GPU path: CPU-vs-CUDA logits cos 1.0000000000 / top1 match at
+L=1, L=16, L=64 (and vs the HF `LiquidAI/LFM3-1.7B-Base` oracle at L=64/424,
+cos ~0.9999998, top1 match). The block-0 divergence was a real bug, not a
+kernel: the base `Device::silu_mul` default composes `silu(gate,out)` then
+`mul(out,up,out)` with `out` aliased as both input and output, and the CUDA
+elementwise `mul` misreads that alias (block-0 hid1, cos ~0.90) while the
+individual `silu`/`mul` pass. Fixed by overriding `CudaDevice::silu_mul` with
+a fused kernel (no alias). Wired into the build: `core/build.sh --cuda`
+(nvcc `-arch=sm_75` + cudart) and `core/test_cuda_logits.cpp` (runs CPU and
+CUDA forwards, prints cos/maxdiff/top1, PASS/FAIL exit); `--all` builds it too
+(guarded on nvcc). Full `--all` build clean (exit 0), CPU default path
+unaffected.
+
+Commits pushed: a3d50ca (CUDA backend), 0a39b0d (build.sh --cuda + test).
