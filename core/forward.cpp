@@ -853,7 +853,11 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
             } else {
                 dev.set(*xb, e.data(), 0, xb->size);
             }
-            if (dump_hid && i == (int)tokens.size() - 1) dump_layer();
+            if (dump_hid && i == (int)tokens.size() - 1) {
+                // layer 0 = raw embedding, matching HF hidden_states[0];
+                // the per-layer dump_layer() below emits the residual after each block.
+                hid_all.insert(hid_all.end(), e.begin(), e.end());
+            }
         }
         for (int li = 0; li < n_layer; li++) {
             Layer & L = layers[size_t(li)];
