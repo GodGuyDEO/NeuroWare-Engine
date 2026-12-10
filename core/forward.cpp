@@ -443,6 +443,7 @@ bool Forward::load_lfm3(int mp, std::string & err) {
         return false;
     }
     // Per-extra-device scratch for the pipeline (same sizes as the primary).
+    extra_scr_.resize(extra_devs_.size());
     for (size_t i = 0; i < extra_devs_.size(); i++) {
         auto s = std::make_unique<Scratch>();
         Device& d = *extra_devs_[i];
