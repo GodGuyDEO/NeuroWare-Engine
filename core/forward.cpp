@@ -935,7 +935,10 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                     st[K - 2] = gated;
                 }
                 d.set(*cy, cyh.data(), 0, cy->size);
-                }
+                d.gemv_all(*L.conv_out_proj, *cy, *down);
+                d.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
+                d.add(*xb, *sub_norm, *down, n_embd);
+                d.copy(*xb, 0, *down, 0, n_embd * 4);
             } else {
                 // gated attention: norm -> qkv -> QK norm -> per-layer RoPE -> KV
                 // -> attention -> per-head sigmoid gate -> o_proj -> post norm -> residual
@@ -990,7 +993,7 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                         qb2.size(), kb2.size(), vb2.size(), kc.size(), vc.size(), nv);
                 }
                 d.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
-                d.add(*xb, *sub_norm, *down, n_embd); d.copy(*xb, 0, *down, 0, n_embd);
+                d.add(*xb, *sub_norm, *down, n_embd); d.copy(*xb, 0, *down, 0, n_embd * 4);
             }
             // FFN (dense, both block types), post-FFN norm + residual
             d.rmsnorm(*xb, *L.ffn_norm, *xnb, n_embd, rms_eps);
@@ -999,15 +1002,19 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
             d.silu_mul(*gate, *up, *mlp_mid, n_ffn);
             d.gemv_all(*L.ffn_down, *mlp_mid, *down);
             d.rmsnorm(*down, *L.post_ffn_norm, *sub_norm, n_embd, rms_eps);
-            d.add(*xb, *sub_norm, *down, n_embd); d.copy(*xb, 0, *down, 0, n_embd);
+            d.add(*xb, *sub_norm, *down, n_embd); d.copy(*xb, 0, *down, 0, n_embd * 4);
             if (dump_hid && i == (int)tokens.size() - 1) dump_layer(d, *xb);
         }
         if (dump_hid) { const char *hp = getenv("NW_DUMP_HID_FILE") ? getenv("NW_DUMP_HID_FILE") : "/tmp/engine_hid.bin"; FILE *o = fopen(hp, "wb"); if (o) { fwrite(hid_all.data(), sizeof(float), hid_all.size(), o); fclose(o); } }
         if (i + 1 == tokens.size() && logits) {
-            // final on device 0 (primary); bring the hidden back to device 0 scratch
-            // if the last layer lives on another device.
-            if (!layer_dev_.empty() && layer_dev_[size_t(n_layer - 1)] != 0) {
-                layer_device(n_layer - 1)->get(*layer_scratch(n_layer - 1).xb, bounce.data(), 0, ne * 4);
+            // final hidden = last layer's xb; copy it to the device-0 scratch before
+            // the final norm + lm_head (xb0 still holds the normed embedding otherwise)
+            const int last_li = n_layer - 1;
+            DeviceBuffer * last_xb = layer_scratch(last_li).xb.get();
+            if (layer_device(last_li) == &dev) {
+                dev.copy(*xb0, 0, *last_xb, 0, ne * 4);
+            } else {
+                layer_device(last_li)->get(*last_xb, bounce.data(), 0, ne * 4);
                 dev.set(*xb0, bounce.data(), 0, ne * 4);
             }
             dev.rmsnorm(*xb0, *output_norm, *xnb0, n_embd, rms_eps);
