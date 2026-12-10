@@ -862,8 +862,8 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
     std::vector<float> bounce(ne);   // host staging for the hidden handoff
     std::vector<float> hid_all;
     const bool dump_hid = getenv("NW_DUMP_HID") != nullptr;
-    const bool dump_conv = getenv("NW_DUMP_CONV") != nullptr;
     auto dump_layer = [&](Device& d, DeviceBuffer& xbv) { if (dump_hid) { std::vector<float> hb(ne); d.get(xbv, hb.data(), 0, ne * 4); hid_all.insert(hid_all.end(), hb.begin(), hb.end()); } };
+    static FILE *sf_ = nullptr;
     for (size_t i = 0; i < tokens.size(); i++) {
         const int pos = start_pos + int(i);
         const int tok = tokens[i];
@@ -935,30 +935,6 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                     st[K - 2] = gated;
                 }
                 d.set(*cy, cyh.data(), 0, cy->size);
-                if (dump_conv && li == 0 && i == (int)tokens.size()-1) {
-                    std::vector<float> cydv(ne); d.get(*cy, cydv.data(), 0, ne);
-                    FILE *cd = fopen("/tmp/engine_cy_dev.bin","wb");
-                    if (cd) { fwrite(cydv.data(), sizeof(float), ne, cd); fclose(cd); }
-                }
-                d.gemv_all(*L.conv_out_proj, *cy, *down);
-                d.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
-                d.add(*xb, *sub_norm, *xb, n_embd);
-                if (dump_conv && li == 0 && i == (int)tokens.size()-1) {
-                    std::vector<float> sb(ne), xb1v(ne), dh(ne);
-                    d.get(*sub_norm, sb.data(), 0, ne * 4);
-                    d.get(*xb, xb1v.data(), 0, ne * 4);
-                    d.get(*down, dh.data(), 0, ne * 4);
-                    FILE *co = fopen("/tmp/engine_conv0.bin","wb");
-                    if (co) { fwrite(sb.data(), sizeof(float), ne, co); fwrite(xb1v.data(), sizeof(float), ne, co); fclose(co); }
-                    FILE *cb = fopen("/tmp/engine_conv0b.bin","wb");
-                    if (cb) { fwrite(cxh.data(), sizeof(float), 3*ne, cb); fwrite(cyh.data(), sizeof(float), ne, cb); fwrite(dh.data(), sizeof(float), ne, cb); fclose(cb); }
-                    {
-                        std::vector<float> cydv(ne); d.get(*cy, cydv.data(), 0, ne*4);
-                        FILE *cd2 = fopen("/tmp/engine_cy_dev2.bin","wb");
-                        if (cd2) { fwrite(cydv.data(), sizeof(float), ne, cd2); fclose(cd2); }
-                        FILE *kn = fopen("/tmp/engine_outproj_kn.bin","wb");
-                        if (kn) { int K = L.conv_out_proj->K, N = L.conv_out_proj->N; fwrite(&K,4,1,kn); fwrite(&N,4,1,kn); fclose(kn); }
-                    }
                 }
             } else {
                 // gated attention: norm -> qkv -> QK norm -> per-layer RoPE -> KV
@@ -1014,7 +990,7 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                         qb2.size(), kb2.size(), vb2.size(), kc.size(), vc.size(), nv);
                 }
                 d.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
-                d.add(*xb, *sub_norm, *xb, n_embd);
+                d.add(*xb, *sub_norm, *down, n_embd); d.copy(*xb, 0, *down, 0, n_embd);
             }
             // FFN (dense, both block types), post-FFN norm + residual
             d.rmsnorm(*xb, *L.ffn_norm, *xnb, n_embd, rms_eps);
@@ -1023,7 +999,7 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
             d.silu_mul(*gate, *up, *mlp_mid, n_ffn);
             d.gemv_all(*L.ffn_down, *mlp_mid, *down);
             d.rmsnorm(*down, *L.post_ffn_norm, *sub_norm, n_embd, rms_eps);
-            d.add(*xb, *sub_norm, *xb, n_embd);
+            d.add(*xb, *sub_norm, *down, n_embd); d.copy(*xb, 0, *down, 0, n_embd);
             if (dump_hid && i == (int)tokens.size() - 1) dump_layer(d, *xb);
         }
         if (dump_hid) { const char *hp = getenv("NW_DUMP_HID_FILE") ? getenv("NW_DUMP_HID_FILE") : "/tmp/engine_hid.bin"; FILE *o = fopen(hp, "wb"); if (o) { fwrite(hid_all.data(), sizeof(float), hid_all.size(), o); fclose(o); } }

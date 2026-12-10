@@ -67,6 +67,8 @@ float        fp16_to_fp32(uint16_t h);
 // Dequantize element k (0..K-1) of one row of `base`, laid out as GGUF type t.
 // Transcribed from ggml-quants.c; verified against it by core/ggml_ref.
 float        dequant_element(const uint8_t * base, int k, Type t);
+// native-quant debug: dequantize one packed row on-device via dequant_one_dev
+std::vector<float> dev_dequant_row(int dev_index, const uint8_t * packed, int K, Type t);
 
 // ---------------------------------------------------------------------------
 // GGUF reader

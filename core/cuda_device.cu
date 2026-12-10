@@ -6,6 +6,7 @@
 #include "engine.h"
 #include <cuda_runtime.h>
 #include <cuda_runtime_api.h>
+#include <cuda_fp16.h>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -87,6 +88,70 @@ __device__ __forceinline__ float blockReduceMax(float val, float* shared) {
     }
     __syncthreads();
     return shared[0];
+}
+
+// ---------------------------------------------------------------------------
+// native-quant: device dequant + packed GEMV (weights stay in gguf packed
+// format on-device; the dot dequantizes per-element in-kernel, so no fp32
+// materialization — this is what lets a 4 GB card hold the model).
+// Mirrors dequant_one() (engine.cpp) and gemv_kernel() exactly (double accum,
+// blockReduceSum), so results match the fp32 path / CPU / HF.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float fp16_to_fp32_dev(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+__device__ __forceinline__ uint32_t le32_dev(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+__device__ __forceinline__ uint16_t le16_dev(const uint8_t* p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+__device__ __forceinline__ void scale_min_k4_dev(int j, const uint8_t* q, int* sc, int* mn) {
+    if (j < 4) { *sc = q[j] & 63; *mn = q[j + 4] & 63; }
+    else { *sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); *mn = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+}
+__device__ float dequant_one_dev(const uint8_t* base, int k, Type t) {
+    switch (t) {
+    case Type::F32: { float v; memcpy(&v, base + size_t(k) * 4, 4); return v; }
+    case Type::F16: return fp16_to_fp32_dev((uint16_t)(base[size_t(k)*2] | (base[size_t(k)*2+1] << 8)));
+    case Type::BF16: { uint32_t u = (uint32_t)(base[size_t(k)*2] | (base[size_t(k)*2+1] << 8)) << 16; float v; memcpy(&v, &u, 4); return v; }
+    case Type::Q4_0: { const uint8_t* b = base + size_t(k/32)*18; float d = fp16_to_fp32_dev(le16_dev(b)); int e=k%32, j=e%16; uint8_t byte=b[2+j]; int q=(e<16)?int(byte&0xF):int(byte>>4); return d*float(q-8); }
+    case Type::Q4_1: { const uint8_t* b = base + size_t(k/32)*20; float d=fp16_to_fp32_dev(le16_dev(b)); float m=fp16_to_fp32_dev(le16_dev(b+2)); int e=k%32,j=e%16; uint8_t byte=b[4+j]; int q=(e<16)?int(byte&0xF):int(byte>>4); return d*float(q)+m; }
+    case Type::Q5_0: { const uint8_t* b=base+size_t(k/32)*22; float d=fp16_to_fp32_dev(le16_dev(b)); uint32_t qh=le32_dev(b+2); int e=k%32,j=e%16; uint8_t byte=b[6+j]; int q; if(e<16){uint32_t xh=((qh>>(j+0))<<4)&0x10u; q=int((byte&0x0F)|xh);} else {uint32_t xh=((qh>>(j+12))&0x10u); q=int((byte>>4)|xh);} return d*float(q-16); }
+    case Type::Q5_1: { const uint8_t* b=base+size_t(k/32)*24; float d=fp16_to_fp32_dev(le16_dev(b)); float m=fp16_to_fp32_dev(le16_dev(b+2)); uint32_t qh=le32_dev(b+4); int e=k%32,j=e%16; uint8_t byte=b[8+j]; int q; if(e<16) q=int((byte&0x0F)|(((qh>>(j+0))<<4)&0x10u)); else q=int((byte>>4)|((qh>>(j+12))&0x10u)); return d*float(q)+m; }
+    case Type::Q8_0: { const uint8_t* b=base+size_t(k/32)*34; float d=fp16_to_fp32_dev(le16_dev(b)); return d*float((int8_t)b[2+(k%32)]); }
+    case Type::Q4_K: { const uint8_t* b=base+size_t(k/256)*144; float d=fp16_to_fp32_dev(le16_dev(b)); float mn=fp16_to_fp32_dev(le16_dev(b+2)); int e=k%256; int g=e/32, r=e%32; int sc,m; scale_min_k4_dev(g,b+4,&sc,&m); uint8_t byte=b[16+(g/2)*32+r]; int q=(g&1)?int(byte>>4):int(byte&0xF); return (d*float(sc))*float(q)-mn*float(m); }
+    case Type::Q5_K: { const uint8_t* b=base+size_t(k/256)*176; float d=fp16_to_fp32_dev(le16_dev(b)); float mn=fp16_to_fp32_dev(le16_dev(b+2)); int e=k%256; int g=e/32,r=e%32; int sc,m; scale_min_k4_dev(g,b+4,&sc,&m); float d1=d*float(sc), m1=mn*float(m); uint32_t u1=1u<<(2*(g/2)); uint32_t u2=2u<<(2*(g/2)); uint8_t byte=b[48+(g/2)*32+r]; uint8_t qb=b[16+r]; int q; if((g&1)==0) q=int((byte&0xF)|((qb&u1)?16:0)); else q=int((byte>>4)|((qb&u2)?16:0)); return d1*float(q)-m1; }
+    case Type::Q6_K: { const uint8_t* b=base+size_t(k/256)*210; float d=fp16_to_fp32_dev(le16_dev(b+208)); int e=k%256; int h=e/128,l=e%128; int q4=l/32,m=l%32; int qlb=h*64+(q4&1)*32+m; int qhb=h*32+m; int scb=h*8+q4*2+(m/16); uint8_t qlv=b[qlb]; uint8_t qhv=b[128+qhb]; int scv=(int)((int8_t)b[192+scb]); int q=int((qlv>>(4*(q4>>1)))&0xF) | int(((qhv>>(2*q4))&3)<<4); return d*float(scv)*float(q-32); }
+    default: return 0.0f;
+    }
+}
+__global__ void gemv_packed_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
+                                   float* __restrict__ y, int row0, int rows, int K,
+                                   Type t, int row_bytes) {
+    int n = blockIdx.x;
+    if (n >= rows) return;
+    const uint8_t* w = W + (size_t)(row0 + n) * row_bytes;
+    double acc = 0.0;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) acc += (double)dequant_one_dev(w, k, t) * (double)x[k];
+    __shared__ double shared[32];
+    acc = blockReduceSum(acc, shared);
+    if (threadIdx.x == 0) y[row0 + n] = (float)acc;
+}
+__global__ void gemv_acc_packed_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
+                                       float* __restrict__ y, int row0, int rows, int K,
+                                       Type t, int row_bytes) {
+    int n = blockIdx.x;
+    if (n >= rows) return;
+    const uint8_t* w = W + (size_t)(row0 + n) * row_bytes;
+    double acc = 0.0;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) acc += (double)dequant_one_dev(w, k, t) * (double)x[k];
+    __shared__ double shared[32];
+    acc = blockReduceSum(acc, shared);
+    if (threadIdx.x == 0) y[row0 + n] = y[row0 + n] + (float)acc;
+}
+
+// debug: dequantize one packed row on-device via dequant_one_dev (CPU comparison)
+__global__ void dq_row_kernel(const uint8_t* __restrict__ packed, float* __restrict__ out, int K, Type t) {
+    for (int k = threadIdx.x; k < K; k += blockDim.x) out[k] = dequant_one_dev(packed, k, t);
 }
 
 // ---------------------------------------------------------------------------
@@ -287,6 +352,8 @@ class CudaDevice final : public Device {
     int dev_ = 0;                      // pinned GPU index
     cudaStream_t stream_ = nullptr;     // per-device stream (created in ctor)
     std::unordered_map<const uint8_t*, float*> gpu_w_;  // native -> device fp32 weights (N*K)
+    std::unordered_map<const uint8_t*, uint8_t*> gpu_packed_;  // native -> device packed gguf bytes (native-quant)
+    bool native_quant_ = false;                                  // use packed GEMV (no fp32 materialization)
 
     static void check(cudaError_t e, const char* what) {
         if (e != cudaSuccess) { fprintf(stderr, "CUDA error in %s: %s\n", what, cudaGetErrorString(e)); }
@@ -299,6 +366,7 @@ public:
     explicit CudaDevice(int dev_index = 0) : dev_(dev_index) {
         cudaSetDevice(dev_);
         if (cudaStreamCreate(&stream_) != cudaSuccess) { fprintf(stderr, "cudaStreamCreate failed\n"); stream_ = nullptr; }
+        native_quant_ = getenv("NW_NATIVE_QUANT") != nullptr;
         cudaDeviceProp p; cudaGetDeviceProperties(&p, dev_);
         printf("[cuda] device %d: %s sm_%d%d, %d SMs, %.1f GiB\n", dev_, p.name, p.major, p.minor,
                p.multiProcessorCount, p.totalGlobalMem / (1024.0*1024.0*1024.0));
@@ -308,10 +376,29 @@ public:
         if (stream_) cudaStreamDestroy(stream_);
         for (auto& kv : gpu_w_) if (kv.second) cudaFree(kv.second);
         gpu_w_.clear();
+        for (auto& kv : gpu_packed_) if (kv.second) cudaFree(kv.second);
+        gpu_packed_.clear();
     }
     std::string name() const override { return "CUDA(sm_75)"; }
     int device_index() const { return dev_; }
     void bind_device() { bind(); }
+    void set_native_quant(bool v) { native_quant_ = v; }
+    // native-quant debug: dequantize one packed row on-device via dequant_one_dev
+    std::vector<float> dequant_row_packed(const uint8_t* packed, int K, Type t) {
+        std::vector<float> out(K);
+        if (K <= 0) return out;
+        bind();
+        size_t row = native_row_bytes(t, K);
+        uint8_t* d_in = nullptr; float* d_out = nullptr;
+        check(cudaMalloc(&d_in, row), "dq in"); check(cudaMalloc(&d_out, sizeof(float)*K), "dq out");
+        check(cudaMemcpy(d_in, packed, row, cudaMemcpyHostToDevice), "dq H2D");
+        int threads=256, blocks=(K+threads-1)/threads;
+        dq_row_kernel<<<blocks, threads, 0, stream_>>>(d_in, d_out, K, t);
+        check(cudaGetLastError(), "dq launch");
+        check(cudaMemcpy(out.data(), d_out, sizeof(float)*K, cudaMemcpyDeviceToHost), "dq D2H");
+        cudaFree(d_in); cudaFree(d_out);
+        return out;
+    }
 
     std::unique_ptr<DeviceBuffer> alloc(size_t size) override {
         bind();
@@ -343,6 +430,19 @@ public:
         auto w = std::make_unique<WeightMatrix>();
         w->type = type; w->K = K; w->N = N; w->native = src;
         w->row_words = 0;
+        if (native_quant_) {
+            // Keep the packed gguf bytes on-device; gemv dequantizes per-element
+            // in-kernel (no fp32 materialization -> fits small cards, less memory).
+            const size_t row = native_row_bytes(type, K);
+            const size_t bytes = row * size_t(N);
+            uint8_t* dev_p = nullptr;
+            if (bytes > 0) {
+                check(cudaMalloc(&dev_p, bytes), "pack_weights packed alloc");
+                check(cudaMemcpy(dev_p, src, bytes, cudaMemcpyHostToDevice), "pack_weights packed upload");
+            }
+            gpu_packed_[src] = dev_p;
+            return w;
+        }
         // dequantize to host fp32 (one pass), then upload to device
         const size_t row = native_row_bytes(type, K);
         std::vector<float> host(size_t(K) * N);
@@ -368,6 +468,16 @@ public:
 
     void gemv(const WeightMatrix& w, int row0, int rows, const DeviceBuffer& x, DeviceBuffer& y) override {
         bind();
+        if (native_quant_) {
+            auto it = gpu_packed_.find(w.native);
+            if (it != gpu_packed_.end()) {
+                int row_bytes = int(native_row_bytes(w.type, w.K));
+                gemv_packed_kernel<<<rows, kBlock, 0, stream_>>>(it->second, (const float*)x.cuda_buf,
+                                 (float*)y.cuda_buf, row0, rows, w.K, w.type, row_bytes);
+                check(cudaGetLastError(), "gemv packed launch");
+                return;
+            }
+        }
         float* W = gpu_w(w);
         if (!W) { fprintf(stderr, "cuda gemv: no gpu weight for native %p\n", w.native); return; }
         int grid = rows;
@@ -376,6 +486,16 @@ public:
     }
     void gemv_acc(const WeightMatrix& w, int row0, int rows, const DeviceBuffer& x, DeviceBuffer& y) override {
         bind();
+        if (native_quant_) {
+            auto it = gpu_packed_.find(w.native);
+            if (it != gpu_packed_.end()) {
+                int row_bytes = int(native_row_bytes(w.type, w.K));
+                gemv_acc_packed_kernel<<<rows, kBlock, 0, stream_>>>(it->second, (const float*)x.cuda_buf,
+                                 (float*)y.cuda_buf, row0, rows, w.K, w.type, row_bytes);
+                check(cudaGetLastError(), "gemv_acc packed launch");
+                return;
+            }
+        }
         float* W = gpu_w(w);
         if (!W) { fprintf(stderr, "cuda gemv_acc: no gpu weight\n"); return; }
         gemv_acc_kernel<<<rows, kBlock, 0, stream_>>>(W, (const float*)x.cuda_buf, (float*)y.cuda_buf, row0, rows, w.K);
@@ -477,6 +597,12 @@ public:
     bool prepare_streaming(WeightMatrix&, std::string&) override {
         bind(); return true; }
 };
+
+// debug helper: dequantize one packed row on-device via dequant_one_dev (CPU comparison)
+std::vector<float> dev_dequant_row(int dev_index, const uint8_t* packed, int K, Type t) {
+    CudaDevice dev(dev_index);
+    return dev.dequant_row_packed(packed, K, t);
+}
 
 std::unique_ptr<Device> make_cuda_device(int dev_index) { return std::make_unique<CudaDevice>(dev_index); }
 int cuda_device_count() { int n = 0; cudaGetDeviceCount(&n); return n; }
