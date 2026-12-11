@@ -49,6 +49,7 @@ enum class Type : uint32_t {
     Q4_K    = 12,
     Q5_K    = 13,
     Q6_K    = 14,
+    IQ4_NL  = 20,
     I8      = 24,
     I16     = 25,
     I32     = 26,
@@ -126,6 +127,7 @@ struct WeightMatrix {
     int     N = 0;               // number of rows (ggml ne1)
     const uint8_t * native = nullptr;
     size_t  row_words = 0;       // packed uints per row
+    bool    use_deq = false;     // per-matrix: host-dequant path (vs packed)
     // Cache state, not logical state: a GEMV may retile a matrix it only holds
     // a const reference to, when the requested rows exceed one texture.
     mutable int resident_row0 = 0;
@@ -140,6 +142,17 @@ struct WeightMatrix {
     // the same values in the same order, just amortized over the whole matrix.
     std::vector<float> deq;
 };
+
+// Fail-fast GEMV status. The engine returns non-zero and poisons the output on
+// failure; the forward path should abort with layer/tensor context instead of
+// running the rest of the layer on NaNs. `layer` is -1 for the lm_head.
+inline bool gemv_ok(int rc, const char * tensor, int layer, std::string & err,
+                    const char * kind = "gemv") {
+    if (rc == 0) return true;
+    err = std::string(kind) + " failed (rc=" + std::to_string(rc) +
+          ") at layer " + std::to_string(layer) + " tensor " + tensor;
+    return false;
+}
 
 struct Device {
     virtual ~Device() = default;
@@ -169,19 +182,23 @@ struct Device {
 
     // y[row0 + i] = W[row0 + i] . x, for i in [0, rows).
     // The rows must be resident (see set_resident).
-    virtual void gemv(const WeightMatrix & w, int row0, int rows,
-                      const DeviceBuffer & x, DeviceBuffer & y) = 0;
+    // Returns 0 on success; non-zero on failure, with the output rows poisoned
+    // (NaN) so a caller that ignores the status cannot read zeros as results.
+    virtual int gemv(const WeightMatrix & w, int row0, int rows,
+                     const DeviceBuffer & x, DeviceBuffer & y) = 0;
 
     // Convenience: every row.
-    void gemv_all(const WeightMatrix & w, const DeviceBuffer & x, DeviceBuffer & y) {
-        gemv(w, 0, w.N, x, y);
+    int gemv_all(const WeightMatrix & w, const DeviceBuffer & x, DeviceBuffer & y) {
+        return gemv(w, 0, w.N, x, y);
     }
 
     // y[row0 + i] += W[row0 + i] . x. Same resident-row contract as gemv.
     // Folds a residual add into the projection: one dispatch instead of two,
     // which matters because decode is dispatch-bound (~10 us per GL call).
-    virtual void gemv_acc(const WeightMatrix & w, int row0, int rows,
-                          const DeviceBuffer & x, DeviceBuffer & y) = 0;
+    // Same status/poisoning contract as gemv: on failure y is not accumulated
+    // into, it is poisoned with NaN.
+    virtual int gemv_acc(const WeightMatrix & w, int row0, int rows,
+                         const DeviceBuffer & x, DeviceBuffer & y) = 0;
 
     // --- elementwise / rowwise ops, one vector of n floats at a time ---
     // These carry no quant formats, so their oracle is the CPU scalar loop.

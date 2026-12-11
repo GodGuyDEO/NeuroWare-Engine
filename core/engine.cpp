@@ -126,6 +126,7 @@ const char * type_name(Type t) {
         case Type::Q4_K: return "Q4_K";
         case Type::Q5_K: return "Q5_K";
         case Type::Q6_K: return "Q6_K";
+        case Type::IQ4_NL: return "IQ4_NL";
         default:         return "UNKNOWN";
     }
 }
@@ -137,6 +138,8 @@ uint32_t type_block_elems(Type t) {
             return 32;
         case Type::Q2_K: case Type::Q3_K: case Type::Q4_K: case Type::Q5_K: case Type::Q6_K:
             return 256;
+        case Type::IQ4_NL:
+            return 32;
         default:
             return 1;
     }
@@ -157,6 +160,7 @@ uint32_t type_block_bytes(Type t) {
         case Type::Q4_K: return 144;
         case Type::Q5_K: return 176;
         case Type::Q6_K: return 210;
+        case Type::IQ4_NL: return 18;
         default:         return 0;
     }
 }
@@ -184,6 +188,7 @@ static Type type_from_id(uint32_t id) {
         case 12: return Type::Q4_K;
         case 13: return Type::Q5_K;
         case 14: return Type::Q6_K;
+        case 20: return Type::IQ4_NL;
         case 24: return Type::I8;
         case 25: return Type::I16;
         case 26: return Type::I32;
@@ -470,6 +475,10 @@ int shader_mode(Type t) {
         case Type::Q6_K: return 7;
         case Type::Q4_1: return 8;
         case Type::Q5_1: return 9;
+        case Type::BF16: return 13;
+        case Type::Q2_K: return 10;
+        case Type::Q3_K: return 11;
+        case Type::IQ4_NL: return 12;
         default:         return -1;
     }
 }
@@ -485,6 +494,8 @@ size_t packed_row_words(Type t, int K) {
         case Type::Q4_K: return size_t(K / 256) * 36;
         case Type::Q5_K: return size_t(K / 256) * 44;
         case Type::Q6_K: return size_t(K / 256) * 53;
+        case Type::Q2_K: return size_t(K / 256) * 21;
+        case Type::Q3_K: return size_t(K / 256) * 28;   // 110 B block + 2 B pad
         case Type::Q4_1: return size_t(K / 32) * 6;
         case Type::Q5_1: return size_t(K / 32) * 7;
         default:         return 0;
@@ -620,6 +631,55 @@ float dequant_one(const uint8_t * base, int k, Type t) {
                      int(((qhv >> (2 * q4)) & 3) << 4);
         return d * float(scv) * float(q - 32);
     }
+    case Type::Q2_K: {                       // ggml dequantize_row_q2_K (d, dmin, scales[16], qs[64])
+        const uint8_t * b = base + size_t(k / 256) * 84;
+        // ggml block_q2_K: scales[16]@0, qs[64]@16, d/min fp16@80/82 (dm last)
+        const uint8_t * sc = b + 0;           // scales[16] (uint8)
+        const uint8_t * qs = b + 16;          // qs[64]
+        const float d  = fp16_to_fp32(le16(b + 80));
+        const float mn = fp16_to_fp32(le16(b + 82));
+        const int e = k % 256, ni = e / 128, rem = e % 128;
+        const int j = rem / 32, half = (rem / 16) % 2, l = rem % 16;
+        const int si = ni * 8 + j * 2 + half;
+        const float dl = d * float(sc[si] & 0xF);
+        const float ml = mn * float(sc[si] >> 4);
+        const uint8_t qb = qs[ni * 32 + l + half * 16];
+        const int q2 = int((qb >> (2 * j)) & 3);
+        return dl * float(q2) - ml;
+    }
+    case Type::Q3_K: {                       // ggml dequantize_row_q3_K per-element (matches block loop)
+        const uint8_t * b = base + size_t(k / 256) * 110;
+        const float d = fp16_to_fp32(le16(b + 108));
+        const uint8_t * qs = b + 32, * hm = b + 0, * sc12 = b + 96;
+        uint32_t aux[4] = {0,0,0,0};
+        aux[0] = uint32_t(sc12[0])|(uint32_t(sc12[1])<<8)|(uint32_t(sc12[2])<<16)|(uint32_t(sc12[3])<<24);
+        aux[1] = uint32_t(sc12[4])|(uint32_t(sc12[5])<<8)|(uint32_t(sc12[6])<<16)|(uint32_t(sc12[7])<<24);
+        aux[2] = uint32_t(sc12[8])|(uint32_t(sc12[9])<<8)|(uint32_t(sc12[10])<<16)|(uint32_t(sc12[11])<<24);
+        uint32_t tmp = aux[2];
+        aux[2] = ((aux[0]>>4)&0x0f0f0f0fu)|(((tmp>>4)&0x03030303u)<<4);
+        aux[3] = ((aux[1]>>4)&0x0f0f0f0fu)|(((tmp>>6)&0x03030303u)<<4);
+        aux[0] = (aux[0]&0x0f0f0f0fu)|(((tmp>>0)&0x03030303u)<<4);
+        aux[1] = (aux[1]&0x0f0f0f0fu)|(((tmp>>2)&0x03030303u)<<4);
+        const int8_t* sc = reinterpret_cast<const int8_t*>(aux);
+        const int e = k % 256, ni = e / 128, rem = e % 128;
+        const int j = rem / 32, half = (rem / 16) % 2, l = rem % 16;
+        const int si = ni * 8 + j * 2 + half;
+        const float dl = d * float(sc[si] - 32);
+        const uint8_t qb = qs[ni * 32 + l + half * 16];
+        const int q3 = int((qb >> (2 * j)) & 3);
+        const int hbit = int((hm[l + half * 16] & (1 << (j + ni * 4))) ? 0 : 4);  // mask carried across ni halves
+        return dl * (float(q3) - float(hbit));
+    }
+    case Type::IQ4_NL: {                     // ggml dequantize_row_iq4_nl (d fp16, qs[16], 32 elems/block)
+        const uint8_t * b = base + size_t(k / 32) * 18;
+        const float d = fp16_to_fp32(le16(b + 0));
+        const uint8_t * qs = b + 2;
+        const int p = k % 32;
+        const uint8_t byte = qs[p / 2];
+        const int nib = (p & 1) ? int(byte >> 4) : int(byte & 0xF);
+        static const int8_t kv[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+        return d * float(kv[nib]);
+    }
     default:
         return 0.0f;
     }
@@ -673,8 +733,8 @@ struct CpuDevice final : Device {
         return w;
     }
 
-    void gemv(const WeightMatrix & w, int row0, int rows,
-              const DeviceBuffer & x, DeviceBuffer & y) override {
+    int gemv(const WeightMatrix & w, int row0, int rows,
+             const DeviceBuffer & x, DeviceBuffer & y) override {
         const uint8_t * ap = w.native;
         const float * xp = reinterpret_cast<const float *>(x.host.data());
         float * yp = reinterpret_cast<float *>(y.host.data());
@@ -688,7 +748,7 @@ struct CpuDevice final : Device {
                 for (int k = 0; k < w.K; ++k) acc += double(r[k]) * double(xp[k]);
                 yp[row0 + n] = float(acc);
             }
-            return;
+            return 0;
         }
         for (int n = 0; n < rows; n++) {
             const uint8_t * r = ap + size_t(row0 + n) * row;
@@ -698,13 +758,14 @@ struct CpuDevice final : Device {
             }
             yp[row0 + n] = float(acc);
         }
+        return 0;
     }
 
     // y += w.x — folds the residual add into the projection so a layer needs one
     // dispatch instead of two. Decode is dispatch-bound (~10 us per GL call), so
     // this is worth more than any kernel tweak.
-    void gemv_acc(const WeightMatrix & w, int row0, int rows,
-                  const DeviceBuffer & x, DeviceBuffer & y) override {
+    int gemv_acc(const WeightMatrix & w, int row0, int rows,
+                 const DeviceBuffer & x, DeviceBuffer & y) override {
         const uint8_t * ap = w.native;
         const float * xp = reinterpret_cast<const float *>(x.host.data());
         float * yp = reinterpret_cast<float *>(y.host.data());
@@ -718,7 +779,7 @@ struct CpuDevice final : Device {
                 for (int k = 0; k < w.K; ++k) acc += double(r[k]) * double(xp[k]);
                 yp[row0 + n] = float(acc);
             }
-            return;
+            return 0;
         }
         for (int n = 0; n < rows; n++) {
             const uint8_t * r = ap + size_t(row0 + n) * row;
@@ -728,6 +789,7 @@ struct CpuDevice final : Device {
             }
             yp[row0 + n] = float(acc);
         }
+        return 0;
     }
 
     void rmsnorm(const DeviceBuffer & x, const DeviceBuffer & w,
@@ -1682,6 +1744,67 @@ void main() {
                 acc += (d * float(q | int(bit)) + m) * x[g*32 + k];
             }
         }
+    } else if (mode == 10) {
+        // Q2_K, 21 uints per 256-element block (84 B, no pad): scales[16]@0,
+        // qs[64]@16, fp16 d@80, fp16 mn@82.
+        int nsb = ngrp >> 3;
+        for (int gs = lane; gs < ngrp; gs += 256) {
+            int sb = gs >> 3;
+            int g  = gs & 7;
+            uint base = uint((wrow*nsb + sb) * 21u);
+            float d  = h2f(w[base + 20] & 0xFFFFu);
+            float mn = h2f(w[base + 20] >> 16);
+            int ni = g >> 2;
+            int j  = g & 3;
+            for (int k = 0; k < 32; k++) {
+                int e = gs*32 + k;
+                int half = (k >= 16) ? 1 : 0;
+                int l  = k & 15;
+                int si = ni*8 + j*2 + half;
+                int sc = int((w[base + (si >> 2)] >> (8*(si & 3))) & 0xFFu);
+                int qb_off = ni*32 + l + half*16;
+                uint qv = w[base + 4 + (qb_off >> 2)];
+                int qb = int((qv >> (8*(qb_off & 3))) & 0xFFu);
+                int q2 = (qb >> (2*j)) & 3;
+                acc += d * float(sc & 0xF) * float(q2) - mn * float(sc >> 4);
+            }
+        }
+    } else if (mode == 11) {
+        // Q3_K, 28 uints per 256-element block (110 B ggml block + 2 B pad).
+        // Byte layout is native: hm[16]@0, qs[64]@32, sc12[12]@96, fp16 d@108.
+        int nsb = ngrp >> 3;
+        for (int gs = lane; gs < ngrp; gs += 256) {
+            int sb = gs >> 3;
+            int g  = gs & 7;
+            uint base = uint((wrow*nsb + sb) * 28u);
+            uint a0 = w[base + 24], a1 = w[base + 25], a2 = w[base + 26];
+            uint tmp = a2;
+            uint b0 = (a0 & 0x0f0f0f0fu) | (((tmp >> 0) & 0x03030303u) << 4);
+            uint b1 = (a1 & 0x0f0f0f0fu) | (((tmp >> 2) & 0x03030303u) << 4);
+            uint b2 = ((a0 >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4);
+            uint b3 = ((a1 >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4);
+            float d = h2f(w[base + 27] & 0xFFFFu);
+            int ni = g >> 2;
+            int j  = g & 3;
+            for (int k = 0; k < 32; k++) {
+                int e = gs*32 + k;
+                int half = (k >= 16) ? 1 : 0;
+                int l  = k & 15;
+                int si = ni*8 + j*2 + half;
+                uint scw = (si >= 12) ? b3 : (si >= 8) ? b2 : (si >= 4) ? b1 : b0;
+                int sc = int((scw >> ((si & 3)*8)) & 0xFFu);
+                if (sc > 127) { sc -= 256; }
+                int qb_off = ni*32 + l + half*16;
+                uint qv = w[base + 8 + (qb_off >> 2)];
+                int qb = int((qv >> (8*(qb_off & 3))) & 0xFFu);
+                int q2 = (qb >> (2*j)) & 3;
+                int hm_off = l + half*16;
+                uint hmv = w[base + (hm_off >> 2)];
+                int hb = int((hmv >> (8*(hm_off & 3))) & 0xFFu);
+                int hbit = ((hb & (1 << (j + ni*4))) != 0) ? 0 : 4;
+                acc += d * float(sc - 32) * float(q2 - hbit) * x[e];
+            }
+        }
     }
 
     part[lane] = acc;
@@ -2198,6 +2321,68 @@ void main() {
                 acc += (d * (q + bit) + m) * x_at(g*32 + k);
             }
         }
+    } else if (mode == 10) {
+        // Q2_K, 21 uints per 256-element block (84 B, no pad): scales[16]@0,
+        // qs[64]@16, fp16 d@80, fp16 mn@82.
+        int nsb = ngrp >> 3;
+        for (int gs = 0; gs < ngrp; gs++) {
+            int sb = gs >> 3;
+            int g  = gs & 7;
+            int base = sb * 21;
+            float d  = h2f(word_at(n, base + 20) & 0xFFFFu);
+            float mn = h2f(word_at(n, base + 20) >> 16);
+            int ni = g >> 2;
+            int j  = g & 3;
+            for (int k = 0; k < 32; k++) {
+                int e = gs*32 + k;
+                int half = (k >= 16) ? 1 : 0;
+                int l  = k & 15;
+                int si = ni*8 + j*2 + half;
+                int sc = int((word_at(n, base + (si >> 2)) >> (8*(si & 3))) & 0xFFu);
+                int qb_off = ni*32 + l + half*16;
+                uint qv = word_at(n, base + 4 + (qb_off >> 2));
+                int qb = int((qv >> (8*(qb_off & 3))) & 0xFFu);
+                int q2 = (qb >> (2*j)) & 3;
+                acc += (d * float(sc & 0xF) * float(q2) - mn * float(sc >> 4)) * x_at(e);
+            }
+        }
+    } else if (mode == 11) {
+        // Q3_K, 28 uints per 256-element block (110 B ggml block + 2 B pad),
+        // same byte layout as the compute kernel: hm[16]@0, qs[64]@32,
+        // sc12[12]@96, fp16 d@108.
+        int nsb = ngrp >> 3;
+        for (int gs = 0; gs < ngrp; gs++) {
+            int sb = gs >> 3;
+            int g  = gs & 7;
+            int base = sb * 28;
+            uint a0 = word_at(n, base + 24), a1 = word_at(n, base + 25), a2 = word_at(n, base + 26);
+            uint tmp = a2;
+            uint b0 = (a0 & 0x0f0f0f0fu) | (((tmp >> 0) & 0x03030303u) << 4);
+            uint b1 = (a1 & 0x0f0f0f0fu) | (((tmp >> 2) & 0x03030303u) << 4);
+            uint b2 = ((a0 >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4);
+            uint b3 = ((a1 >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4);
+            float d = h2f(word_at(n, base + 27) & 0xFFFFu);
+            int ni = g >> 2;
+            int j  = g & 3;
+            for (int k = 0; k < 32; k++) {
+                int e = gs*32 + k;
+                int half = (k >= 16) ? 1 : 0;
+                int l  = k & 15;
+                int si = ni*8 + j*2 + half;
+                uint scw = (si >= 12) ? b3 : (si >= 8) ? b2 : (si >= 4) ? b1 : b0;
+                int sc = int((scw >> ((si & 3)*8)) & 0xFFu);
+                if (sc > 127) { sc -= 256; }
+                int qb_off = ni*32 + l + half*16;
+                uint qv = word_at(n, base + 8 + (qb_off >> 2));
+                int qb = int((qv >> (8*(qb_off & 3))) & 0xFFu);
+                int q2 = (qb >> (2*j)) & 3;
+                int hm_off = l + half*16;
+                uint hmv = word_at(n, base + (hm_off >> 2));
+                int hb = int((hmv >> (8*(hm_off & 3))) & 0xFFu);
+                int hbit = ((hb & (1 << (j + ni*4))) != 0) ? 0 : 4;
+                acc += d * float(sc - 32) * float(q2 - hbit) * x_at(e);
+            }
+        }
     }
 
     o = vec4(acc, 0.0, 0.0, 1.0);
@@ -2588,6 +2773,21 @@ void repack_rows(Type t, const uint8_t * src, uint32_t * out, int K, int r0, int
                 std::memcpy(o + 37, b + 128, 64);   // qh
             }
             break;
+        case Type::Q2_K:
+            // 21 uints/block (84B) == packed_row_words(Q2_K); raw block copy, like Q4_K/Q5_K
+            std::memcpy(orow, row, size_t(K / 256) * 84);
+            break;
+        case Type::Q3_K: {
+            // 28 uints/block (112B) == packed_row_words(Q3_K): the 110B ggml
+            // block (hm@0, qs@32, sc12@96, fp16 d@108) plus 2 pad bytes.
+            for (int s = 0; s < K / 256; s++) {
+                const uint8_t * b = row + size_t(s) * 110;
+                uint32_t * o = orow + size_t(s) * 28;
+                std::memset(o, 0, 28 * sizeof(uint32_t));
+                std::memcpy(o, b, 110);
+            }
+            break;
+        }
         default:
             break;
         }
@@ -2619,6 +2819,7 @@ struct GlDevice final : Device {
     // --- texture-path state ---
     GLuint vao_ = 0, vbo_ = 0, fbo_ = 0;
     GLuint prog_gemv = 0, prog_reduce = 0, prog_elem = 0;
+    GLuint fs_gemv_ = 0;
     GLint tloc_k = -1, tloc_mode = -1, tloc_ngrp = -1;
     GLint t_rloc_n = -1, t_rloc_rmode = -1, t_rloc_eps = -1, t_rloc_hd = -1;
     GLint eloc_n = -1, eloc_emode = -1, eloc_eps = -1, eloc_hd = -1;
@@ -2886,7 +3087,7 @@ struct GlDevice final : Device {
         gl.glEnableVertexAttribArray(0);
         gl.glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, nullptr);
 
-        prog_gemv = make_prog(k_tex_vs, k_tex_gemv_fs, err);
+        prog_gemv = make_prog(k_tex_vs, k_tex_gemv_fs, err, &fs_gemv_);
         if (!prog_gemv) { return false; }
         tloc_k    = gl.glGetUniformLocation(prog_gemv, "K");
         tloc_mode = gl.glGetUniformLocation(prog_gemv, "mode");
@@ -2976,7 +3177,7 @@ struct GlDevice final : Device {
         return true;
     }
 
-    GLuint make_prog(const char * vs, const char * fs, std::string & err) {
+    GLuint make_prog(const char * vs, const char * fs, std::string & err, GLuint * fs_out = nullptr) {
         GLuint v = gl.glCreateShader(GL_VERTEX_SHADER);
         gl.glShaderSource(v, 1, &vs, nullptr);
         gl.glCompileShader(v);
@@ -3002,7 +3203,7 @@ struct GlDevice final : Device {
         gl.glAttachShader(p, v);
         gl.glAttachShader(p, f);
         gl.glDeleteShader(v);
-        gl.glDeleteShader(f);
+        if (fs_out) { *fs_out = f; } else { gl.glDeleteShader(f); }
         gl.glLinkProgram(p);
         gl.glGetProgramiv(p, GL_LINK_STATUS, &ok);
         if (!ok) {
@@ -3011,6 +3212,7 @@ struct GlDevice final : Device {
             err = std::string("program link failed:\n") + log;
             return 0;
         }
+        if (fs_out) { *fs_out = f; }
         return p;
     }
 
@@ -3044,6 +3246,8 @@ struct GlDevice final : Device {
     // Copy a float device buffer into a 1-D R32F texture through a PBO.
     bool upload_f32(GLuint & tex, int & tw, int & th, const DeviceBuffer & b, int n,
                     std::string & err) {
+        // Same stale-error guard: only this upload's errors should fail it.
+        for (int i = 0; i < 64; i++) { if (gl.glGetError() == 0) break; }
         if (!ensure_tex(tex, tw, th, n, 1, GL_R32F, GL_RED, GL_FLOAT, err)) { return false; }
         gl.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, b.bo);
         gl.glBindTexture(GL_TEXTURE_2D, tex);
@@ -3093,8 +3297,18 @@ struct GlDevice final : Device {
     }
 
     bool tex_set_resident(const WeightMatrix & w, int r0, int r1, std::string & err) {
-        if (r1 <= r0) { w.resident_rows = 0; return true; }
-        if (!tex_set_deq(w, r0, r1, err)) { return false; }
+            if (r1 <= r0) { w.resident_rows = 0; return true; }
+            // Drain any error left by earlier calls so the check below reflects
+            // only this upload. A stale GL error used to misreport a successful
+            // upload as "weight texture upload failed".
+            for (int i = 0; i < 64; i++) { if (gl.glGetError() == 0) break; }
+            if (w.use_deq) {
+                // Host-dequantized weights: R32F dequant texture the gemv_deq path reads.
+                if (!tex_set_deq(w, r0, r1, err)) return false;
+                w.resident_row0 = r0;
+                w.resident_rows = int(r1 - r0);
+                return true;
+            }
         const size_t rows = size_t(r1 - r0);
         const size_t texw = (w.row_words + 3) / 4;
         const size_t stride = texw * 4;
@@ -3145,7 +3359,6 @@ struct GlDevice final : Device {
     // Host-dequantized weights: [K x rows] R32F. No shift or mask is left in
     // the shader, so a wrong answer here cannot be a bit-extraction bug.
     bool tex_set_deq(const WeightMatrix & w, int r0, int r1, std::string & err) {
-        if (lut_mode_ != 10) { return true; }
         const int rows = r1 - r0;
         if (rows <= 0) { return true; }
         if (w.K > max_tex_) {
@@ -3273,10 +3486,10 @@ struct GlDevice final : Device {
         // here each GEMV reads whatever matrix happened to be loaded last --
         // the dense q/k/v projections were all using the final weight. Upload
         // the exact window we are about to read; the GGUF bytes stay in w.native.
-        if (!tex_set_resident(w, row0, row0 + rows, err)) { return; }
+        if (!tex_set_resident(w, row0, row0 + rows, err)) return;
         // tex_set_resident also refreshes the LUT/dequant texture for the
         // experimental NW_GL_LUT modes -- they need the same per-GEMV refresh.
-        if (lut_mode_ == 10) { gemv_deq(w, row0, rows, x, y, err); return; }
+        if (w.use_deq) { gemv_deq(w, row0, rows, x, y, err); return; }
         if (lut_mode_ == 11) { gemv_lut(w, row0, rows, x, y, err); return; }
         if (w.resident_rows <= 0) { return; }
         if (!upload_f32(tex_x_, tex_x_w_, tex_x_h_, x, w.K, err)) { return; }
@@ -3297,6 +3510,46 @@ struct GlDevice final : Device {
                    max_tex_, rows, row0);
         }
         gl.glUniform1i(tloc_ngrp, w.K / 32);
+        if (std::getenv("NW_FS_DUMP")) {
+            GLint cur = 0; gl.glGetIntegerv(0x8B8D /*GL_CURRENT_PROGRAM*/, &cur);
+            const char * fssrc = k_tex_gemv_fs;
+            int deq = (std::strstr(fssrc, "word_at") != nullptr) + (std::strstr(fssrc, "h2f") != nullptr)
+                    + (std::strstr(fssrc, "base + 20") != nullptr);
+            int simple = (std::strstr(fssrc, "texelFetch(wtex, ivec2(k, n)") != nullptr)
+                      + (std::strstr(fssrc, "texelFetch(wtex,k,n)") != nullptr);
+            int m10 = 0;
+            { const char * p = fssrc; while ((p = std::strstr(p, "mode == 10")) != nullptr) { m10++; p += 9; } }
+            printf("  [fsdump] GL_CURRENT_PROGRAM=%d prog_gemv=%d %s  (bound-to-gemv=%d)\n",
+                   cur, prog_gemv, cur == prog_gemv ? "GEVMV" : "NOT-GEMV", cur == prog_gemv);
+            printf("  [fsdump] linked FS (k_tex_gemv_fs) dequant_markers=%d simple_dot_markers=%d mode==10_blocks=%d\n",
+                   deq, simple, m10);
+            // capture draw-time inputs: tex_w_ (packed RGBA32UI) and tex_x_ (R32F)
+            {
+                int tw_ = tex_w_w_, th_ = tex_w_h_;
+                size_t nw_ = (size_t)tw_ * 4;  // RGBA32UI = 4 uint32 per pixel
+                std::vector<uint32_t> twb(nw_ * (size_t)th_);
+                gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+                gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_w_, 0);
+                gl.glReadPixels(0, 0, tw_, th_, GL_RGBA_INTEGER, GL_UNSIGNED_INT, twb.data());
+                const char * tf = getenv("NW_FS_DUMP_FILE");
+                if (tf) { std::string p = std::string(tf) + ".texw"; FILE * f = fopen(p.c_str(), "wb"); if (f) { fwrite(twb.data(), 4, twb.size(), f); fclose(f); } }
+                int nx_ = tex_x_w_, nxh_ = tex_x_h_;
+                std::vector<float> txb((size_t)nx_ * nxh_);
+                gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_x_, 0);
+                gl.glReadPixels(0, 0, nx_, nxh_, GL_RED, GL_FLOAT, txb.data());
+                if (tf) { std::string p = std::string(tf) + ".texx"; FILE * f = fopen(p.c_str(), "wb"); if (f) { fwrite(txb.data(), 4, txb.size(), f); fclose(f); } }
+                printf("  [fsdump] tex_w_ %dx%d RGBA32UI first8 = %u %u %u %u | %u %u %u %u\n",
+                       tw_, th_, twb[0],twb[1],twb[2],twb[3],twb[4],twb[5],twb[6],twb[7]);
+                printf("  [fsdump] tex_x_ %dx%d R32F first8 = %.6g %.6g %.6g %.6g | %.6g %.6g %.6g %.6g\n",
+                       nx_, nxh_, txb[0],txb[1],txb[2],txb[3],txb[4],txb[5],txb[6],txb[7]);
+                gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_out_, 0);
+            }
+            if (getenv("NW_FS_DUMP_FILE")) {
+                FILE * f = fopen(getenv("NW_FS_DUMP_FILE"), "w");
+                if (f) { fwrite(fssrc, 1, strlen(fssrc), f); fclose(f); }
+                printf("  [fsdump] FS source -> %s\n", getenv("NW_FS_DUMP_FILE"));
+            }
+        }
         draw_rows(tex_out_, rows);
         readback(y, rows, row0);
     }
@@ -3513,6 +3766,32 @@ struct GlDevice final : Device {
                   type_name(type) + " block size " + std::to_string(elems);
             return nullptr;
         }
+        // Per-type routing (per-matrix via WeightMatrix::use_deq):
+        //   deq   : Q2_K (packed mode 10), IQ4_NL, BF16
+        //   packed: Q3_K (mode 11 verified), Q4_K/Q4_1/Q5_K/Q5_1/Q6_K/Q8_K (mode 5/6)
+        // Debug overrides: NW_PACKED_Q2K forces Q2 packed; NW_DEQ_Q3K forces Q3 deq.
+        const bool fq2 = getenv("NW_PACKED_Q2K") != nullptr;
+        const bool fq3deq = getenv("NW_DEQ_Q3K") != nullptr;
+        bool deq_type;
+        if (type == Type::IQ4_NL || type == Type::BF16) deq_type = true;
+        else if (type == Type::Q2_K) deq_type = !fq2;
+        else if (type == Type::Q3_K) deq_type = fq3deq;
+        else deq_type = false;
+        if (deq_type) {
+            if (path == Path::Compute && init_texture(err)) { path = Path::Texture; }
+            auto w = std::make_unique<WeightMatrix>();
+            w->type = type;
+            w->K = K;
+            w->N = N;
+            w->row_words = 0;
+            w->native = src;
+            w->use_deq = true;
+            return w;
+        }
+        // Packed type: must be off deq and on the texture device, regardless of
+        // any deq tensor packed earlier (lut_mode_ is global per device).
+        lut_mode_ = 0;
+        if (path == Path::Compute && init_texture(err)) { path = Path::Texture; }
         const size_t words = packed_row_words(type, K);
         if (words == 0) { err = "cannot pack " + std::string(type_name(type)); return nullptr; }
         auto w = std::make_unique<WeightMatrix>();
@@ -3597,27 +3876,45 @@ struct GlDevice final : Device {
         return true;
     }
 
-    void gemv(const WeightMatrix & w, int row0, int rows,
-              const DeviceBuffer & x, DeviceBuffer & y) override {
-        gemv_impl(w, row0, rows, x, y, 0);
+    int gemv(const WeightMatrix & w, int row0, int rows,
+             const DeviceBuffer & x, DeviceBuffer & y) override {
+        return gemv_impl(w, row0, rows, x, y, 0);
     }
-    void gemv_acc(const WeightMatrix & w, int row0, int rows,
-                  const DeviceBuffer & x, DeviceBuffer & y) override {
-        gemv_impl(w, row0, rows, x, y, 1);
+    int gemv_acc(const WeightMatrix & w, int row0, int rows,
+                 const DeviceBuffer & x, DeviceBuffer & y) override {
+        return gemv_impl(w, row0, rows, x, y, 1);
     }
 
     // Shared body of gemv / gemv_acc. `accum` selects whether the existing y row
     // is added in (residual folded into the projection) or overwritten.
-    void gemv_impl(const WeightMatrix & w, int row0, int rows,
-                   const DeviceBuffer & x, DeviceBuffer & y, int accum) {
+    // Overwrite [row0, row0+rows) of y with NaN so a caller that ignores the
+    // return status cannot read stale zeros as if they were results.
+    void poison(DeviceBuffer & y, int row0, int rows) {
+        uint32_t bits = 0x7fc00000u;              // quiet NaN
+        std::vector<float> nanv(static_cast<size_t>(rows));
+        for (float & v : nanv) { std::memcpy(&v, &bits, 4); }
+        set(y, nanv.data(), size_t(row0) * 4, size_t(rows) * 4);
+    }
+
+    int gemv_impl(const WeightMatrix & w, int row0, int rows,
+                  const DeviceBuffer & x, DeviceBuffer & y, int accum) {
         // Texture weights live in a texture, not in w.packed (only the compute
         // path packs into a device buffer). Check the path before the guard.
-        if (rows <= 0) { return; }
+        if (rows <= 0) { return 0; }
         last_err_.clear();
+        // A buffer with no GL object (bo == 0) means it was allocated on another
+        // device. Without this, glBufferSubData on buffer 0 leaves a stale error
+        // that the next upload check misreports, and the GEMV reads zeros.
+        if (x.bo == 0 || y.bo == 0) {
+            last_err_ = "gemv: missing GL buffer object (buffer allocated on another device?)";
+            if (y.bo != 0) { poison(y, row0, rows); }
+            return 1;
+        }
         if (path == Path::Texture) {
             if (accum == 0) {
                 gemv_texture(w, row0, rows, x, y, last_err_);
-                return;
+                if (!last_err_.empty()) { poison(y, row0, rows); return 1; }
+                return 0;
             }
             // No accumulate mode in the texture fragment shader. Compute into a
             // persistent scratch, then add into y with the existing elementwise
@@ -3625,9 +3922,9 @@ struct GlDevice final : Device {
             // absolute row offset; forward currently only uses row0 == 0.
             const size_t need = size_t(row0 + rows) * 4;
             if (!acc_tmp_ || acc_tmp_->size < need) { acc_tmp_ = alloc(need); }
-            if (!acc_tmp_) { last_err_ = "gemv_acc: scratch alloc failed"; return; }
+            if (!acc_tmp_) { last_err_ = "gemv_acc: scratch alloc failed"; poison(y, row0, rows); return 1; }
             gemv_texture(w, row0, rows, x, *acc_tmp_, last_err_);
-            if (!last_err_.empty()) { return; }
+            if (!last_err_.empty()) { poison(y, row0, rows); return 1; }
             if (row0 == 0) {
                 add(*acc_tmp_, y, y, rows);
             } else {
@@ -3637,9 +3934,13 @@ struct GlDevice final : Device {
                 for (int i = 0; i < rows; i++) { b[row0 + i] += a[row0 + i]; }
                 set(y, b.data(), 0, b.size() * 4);
             }
-            return;
+            return 0;
         }
-        if (!w.packed) { return; }
+        if (!w.packed) {
+            last_err_ = "gemv: compute path has no packed weight buffer";
+            poison(y, row0, rows);
+            return 1;
+        }
         gl.glUseProgram(prog);
         gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, w.packed->bo);
         gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, x.bo);
@@ -3667,10 +3968,15 @@ struct GlDevice final : Device {
             gl.glDispatchCompute(GLuint(wg), 1, 1);
             if (gl.glGetError) {
                 const GLenum e = gl.glGetError();
-                if (e != 0 && !last_err_.empty()) { last_err_ = "compute dispatch GL 0x" + std::to_string(e); return; }
+                if (e != 0 && !last_err_.empty()) {
+                    last_err_ = "compute dispatch GL 0x" + std::to_string(e);
+                    poison(y, row0, rows);
+                    return 1;
+                }
             }
         }
         gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        return 0;
     }
 
     // Rowwise op dispatch. `w` is only read by RMSNorm (mode 0); softmax and

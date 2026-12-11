@@ -185,6 +185,10 @@ bool Forward::load(int mp, std::string & err) {
             L.gate_exps = load_w3(p + "ffn_gate_exps.weight");
             L.up_exps = load_w3(p + "ffn_up_exps.weight");
             L.down_exps = load_w3(p + "ffn_down_exps.weight");
+            if (!L.gate_exps || !L.up_exps || !L.down_exps) {
+                err = "failed to load one or more expert tensors (last error: " + err + ")";
+                return false;
+            }
             // Few-expert models fit whole on a modern card. Pin all expert
             // tensors once at load so the decode loop never re-uploads a slice;
             // fine-grained 60-expert models stay tiled unless explicitly pinned.
@@ -491,9 +495,9 @@ void Forward::setup_pipeline(std::vector<std::unique_ptr<Device>> extras, const 
 bool Forward::moe_block(const Layer & L, const DeviceBuffer & xnb, DeviceBuffer & out,
                         DeviceBuffer & router, DeviceBuffer & gate, DeviceBuffer & up,
                         DeviceBuffer & gate_s, DeviceBuffer & mid, DeviceBuffer & down,
-                        std::string & err) {
+                        int li, std::string & err) {
     count_op("moe.router.gemv_all");
-    dev.gemv_all(*L.ffn_gate_inp, xnb, router);
+    if (!gemv_ok(dev.gemv_all(*L.ffn_gate_inp, xnb, router), "ffn_gate_inp", li, err)) return false;
     moe_lg_.resize(size_t(n_expert));
     count_op("moe.router.get");
     dev.get(router, moe_lg_.data(), 0, size_t(n_expert) * 4);
@@ -535,9 +539,9 @@ bool Forward::moe_block(const Layer & L, const DeviceBuffer & xnb, DeviceBuffer 
             if (!dev.set_resident(*L.up_exps, r0, n_ff_exp, err)) { return false; }
         }
         count_op("moe.expert.gate.gemv");
-        dev.gemv(*L.gate_exps, r0, n_ff_exp, xnb, *moe_gb_);
+        if (!gemv_ok(dev.gemv(*L.gate_exps, r0, n_ff_exp, xnb, *moe_gb_), "gate_exps", li, err)) return false;
         count_op("moe.expert.up.gemv");
-        dev.gemv(*L.up_exps,   r0, n_ff_exp, xnb, *moe_ub_);
+        if (!gemv_ok(dev.gemv(*L.up_exps,   r0, n_ff_exp, xnb, *moe_ub_), "up_exps", li, err)) return false;
         // The slice landed at [r0, r0+n_ff_exp) of the big buffer. Copy it
         // device-to-device into the small gate/up scratch; no host round trip.
         count_op("moe.expert.copy");
@@ -552,7 +556,7 @@ bool Forward::moe_block(const Layer & L, const DeviceBuffer & xnb, DeviceBuffer 
             if (!dev.set_resident(*L.down_exps, d0, n_embd, err)) { return false; }
         }
         count_op("moe.expert.down.gemv");
-        dev.gemv(*L.down_exps, d0, n_embd, mid, *moe_db_);
+        if (!gemv_ok(dev.gemv(*L.down_exps, d0, n_embd, mid, *moe_db_), "down_exps", li, err)) return false;
         count_op("moe.expert.copy");
         dev.copy(*moe_acc_tmp_, 0, *moe_db_, size_t(d0) * 4, size_t(n_embd) * 4);
         count_op("moe.add_scaled");
@@ -574,13 +578,13 @@ bool Forward::moe_block(const Layer & L, const DeviceBuffer & xnb, DeviceBuffer 
     if (std::fabs(dot) > 1e-30) { sgate = (dot / (1.0 + std::exp(-dot))) / dot; }
 
     count_op("moe.shared.gemv_all");
-    dev.gemv_all(*L.ffn_gate_shexp, xnb, gate);
+    if (!gemv_ok(dev.gemv_all(*L.ffn_gate_shexp, xnb, gate), "ffn_gate_shexp", li, err)) return false;
     count_op("moe.shared.gemv_all");
-    dev.gemv_all(*L.ffn_up_shexp, xnb, up);
+    if (!gemv_ok(dev.gemv_all(*L.ffn_up_shexp, xnb, up), "ffn_up_shexp", li, err)) return false;
     count_op("moe.silu_mul");
     dev.silu_mul(gate, up, mid, n_ff_shexp);
     count_op("moe.shared.gemv_all");
-    dev.gemv_all(*L.ffn_down_shexp, mid, down);
+    if (!gemv_ok(dev.gemv_all(*L.ffn_down_shexp, mid, down), "ffn_down_shexp", li, err)) return false;
     count_op("moe.add_scaled");
     dev.add_scaled(down, out, float(sgate), n_embd);
     }
@@ -740,9 +744,9 @@ bool Forward::run_range(const std::vector<int> & tokens, int start_pos,
             dbg(pos, li, "norm", xnb);
             accum("attn.norm", _t); }
             { const auto _t = tick("qkv.gemv");
-            dev.gemv_all(*L.attn_q, *xnb, *qb);
-            dev.gemv_all(*L.attn_k, *xnb, *kb);
-            dev.gemv_all(*L.attn_v, *xnb, *vb);
+            if (!gemv_ok(dev.gemv_all(*L.attn_q, *xnb, *qb), "attn_q", li, err)) return false;
+            if (!gemv_ok(dev.gemv_all(*L.attn_k, *xnb, *kb), "attn_k", li, err)) return false;
+            if (!gemv_ok(dev.gemv_all(*L.attn_v, *xnb, *vb), "attn_v", li, err)) return false;
             dbg(pos, li, "qkv", qb);
             accum("qkv.gemv", _t); }
             { const auto _t = tick("rope+kv");
@@ -788,7 +792,7 @@ bool Forward::run_range(const std::vector<int> & tokens, int start_pos,
             accum("attn.mh", _t); }
             { const auto _t = tick("attn.out");
             // residual folded into the projection: one dispatch instead of two
-            dev.gemv_acc(*L.attn_output, 0, L.attn_output->N, *attn_out, *xb);
+            if (!gemv_ok(dev.gemv_acc(*L.attn_output, 0, L.attn_output->N, *attn_out, *xb), "attn_output", li, err)) return false;
             dbg(pos, li, "attn", xb);
             accum("attn.out", _t); }
             tele(int(pos), tok, li, "attn", last);
@@ -798,13 +802,13 @@ bool Forward::run_range(const std::vector<int> & tokens, int start_pos,
             { const auto _t = tick(L.moe ? "moe" : "mlp");
             if (L.moe) {
                 if (!moe_block(L, *xnb, *moe_out, *logits_b, *gate, *up,
-                               *gate_s, *mlp_mid, *down, err)) { return false; }
+                               *gate_s, *mlp_mid, *down, li, err)) { return false; }
                 dev.add(*xb, *moe_out, *xb, n_embd);        // residual
             } else {
-                dev.gemv_all(*L.ffn_gate, *xnb, *gate);
-                dev.gemv_all(*L.ffn_up, *xnb, *up);
+                if (!gemv_ok(dev.gemv_all(*L.ffn_gate, *xnb, *gate), "ffn_gate", li, err)) return false;
+                if (!gemv_ok(dev.gemv_all(*L.ffn_up, *xnb, *up), "ffn_up", li, err)) return false;
                 dev.silu_mul(*gate, *up, *mlp_mid, n_ffn);   // one dispatch, was two
-                dev.gemv_acc(*L.ffn_down, 0, L.ffn_down->N, *mlp_mid, *xb);  // + residual
+                if (!gemv_ok(dev.gemv_acc(*L.ffn_down, 0, L.ffn_down->N, *mlp_mid, *xb), "ffn_down", li, err)) return false;
             }
             tele(int(pos), tok, li, "ffn", last);
             dbg(pos, li, "ffn", xb);
@@ -816,7 +820,7 @@ bool Forward::run_range(const std::vector<int> & tokens, int start_pos,
         dev.rmsnorm(*xb, *output_norm, *xnb, n_embd, rms_eps);
         accum("logits.norm", _t); }
         { const auto _t = tick("logits.gemv");
-        dev.gemv_all(*(tied_output_ ? token_embd : output_w), *xnb, *logits_b);
+        if (!gemv_ok(dev.gemv_all(*(tied_output_ ? token_embd : output_w), *xnb, *logits_b), "lm_head", -1, err)) return false;
         accum("logits.gemv", _t); }
         { const auto _t = tick("logits.read");
         logits->resize(size_t(n_vocab));
@@ -922,7 +926,7 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                 // shortconv: operator norm -> in_proj -> host causal conv over the
                 // (K-1) ring state -> C*out -> out_proj -> post norm -> residual
                 d.rmsnorm(*xb, *L.attn_norm, *xnb, n_embd, rms_eps);
-                d.gemv_all(*L.conv_in_proj, *xnb, *cx);
+                if (!gemv_ok(d.gemv_all(*L.conv_in_proj, *xnb, *cx), "conv_in_proj", li, err)) return false;
                 d.get(*cx, cxh.data(), 0, cx->size);
                 const int K = L.conv_k;
                 const int hidden = n_embd;
@@ -945,7 +949,7 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                     st[K - 2] = gated;
                 }
                 d.set(*cy, cyh.data(), 0, cy->size);
-                d.gemv_all(*L.conv_out_proj, *cy, *down);
+                if (!gemv_ok(d.gemv_all(*L.conv_out_proj, *cy, *down), "conv_out_proj", li, err)) return false;
                 d.rmsnorm(*down, *L.post_attn_norm, *sub_norm, n_embd, rms_eps);
                 d.add(*xb, *sub_norm, *down, n_embd);
                 d.copy(*xb, 0, *down, 0, n_embd * 4);
@@ -953,9 +957,9 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                 // gated attention: norm -> qkv -> QK norm -> per-layer RoPE -> KV
                 // -> attention -> per-head sigmoid gate -> o_proj -> post norm -> residual
                 d.rmsnorm(*xb, *L.attn_norm, *xnb, n_embd, rms_eps);
-                d.gemv_all(*L.attn_q, *xnb, *qb);
-                d.gemv_all(*L.attn_k, *xnb, *kb);
-                d.gemv_all(*L.attn_v, *xnb, *vb);
+                if (!gemv_ok(d.gemv_all(*L.attn_q, *xnb, *qb), "attn_q", li, err)) return false;
+                if (!gemv_ok(d.gemv_all(*L.attn_k, *xnb, *kb), "attn_k", li, err)) return false;
+                if (!gemv_ok(d.gemv_all(*L.attn_v, *xnb, *vb), "attn_v", li, err)) return false;
                 d.qk_norm(*qb, *L.q_norm, n_head, head_dim, rms_eps);
                 d.qk_norm(*kb, *L.k_norm, n_kv_head, head_dim, rms_eps);
                 d.rope(*qb, n_head, L.rope_dim, pos, L.rope_theta);
@@ -966,7 +970,7 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                 d.softmax_rows(*smh_b, *pmh_b, n_head, n_kv);
                 d.attn_vsum_mh(*pmh_b, *L.v_slab, *attn_out, n_head, heads_per_kv, head_dim, n_kv, L.kv_dim);
                 // per-head sigmoid gate from the normed input, applied before o_proj
-                d.gemv_all(*L.attn_gate, *xnb, *gate_vec);
+                if (!gemv_ok(d.gemv_all(*L.attn_gate, *xnb, *gate_vec), "attn_gate", li, err)) return false;
                 d.get(*attn_out, aoh.data(), 0, attn_out->size);
                 d.get(*gate_vec, gvec.data(), 0, gate_vec->size);
                 for (int h = 0; h < n_head; h++) {
@@ -974,7 +978,7 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                     for (int dd = 0; dd < head_dim; dd++) aoh[size_t(h) * head_dim + dd] *= g;
                 }
                 d.set(*attn_out, aoh.data(), 0, attn_out->size);
-                d.gemv_all(*L.attn_output, *attn_out, *down);
+                if (!gemv_ok(d.gemv_all(*L.attn_output, *attn_out, *down), "attn_output", li, err)) return false;
                 if (li == 2 && pos == (int)tokens.size() - 1 && getenv("NW_DUMP_ATTN")) {
                     std::vector<float> aoh2(n_head * head_dim), dn2(n_embd);
                     d.get(*attn_out, aoh2.data(), 0, aoh2.size()*4);
@@ -1007,10 +1011,10 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
             }
             // FFN (dense, both block types), post-FFN norm + residual
             d.rmsnorm(*xb, *L.ffn_norm, *xnb, n_embd, rms_eps);
-            d.gemv_all(*L.ffn_gate, *xnb, *gate);
-            d.gemv_all(*L.ffn_up, *xnb, *up);
+            if (!gemv_ok(d.gemv_all(*L.ffn_gate, *xnb, *gate), "ffn_gate", li, err)) return false;
+            if (!gemv_ok(d.gemv_all(*L.ffn_up, *xnb, *up), "ffn_up", li, err)) return false;
             d.silu_mul(*gate, *up, *mlp_mid, n_ffn);
-            d.gemv_all(*L.ffn_down, *mlp_mid, *down);
+            if (!gemv_ok(d.gemv_all(*L.ffn_down, *mlp_mid, *down), "ffn_down", li, err)) return false;
             d.rmsnorm(*down, *L.post_ffn_norm, *sub_norm, n_embd, rms_eps);
             d.add(*xb, *sub_norm, *down, n_embd); d.copy(*xb, 0, *down, 0, n_embd * 4);
             if (dump_hid && i == (int)tokens.size() - 1) dump_layer(d, *xb);
@@ -1029,7 +1033,7 @@ bool Forward::run_range_lfm3(const std::vector<int> & tokens, int start_pos,
             }
             dev.rmsnorm(*xb0, *output_norm, *xnb0, n_embd, rms_eps);
             const WeightMatrix & out_w = tied_output_ ? *token_embd : *output_w;
-            dev.gemv_all(out_w, *xnb0, *logits_b0);
+            if (!gemv_ok(dev.gemv_all(out_w, *xnb0, *logits_b0), "lm_head", -1, err)) return false;
             logits->resize(size_t(n_vocab));
             dev.get(*logits_b0, logits->data(), 0, logits_b0->size);
         }

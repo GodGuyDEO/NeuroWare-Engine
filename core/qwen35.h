@@ -69,8 +69,8 @@ private:
     bool load_vec(const std::string & name, std::unique_ptr<DeviceBuffer> & out, std::string & err);
     bool load_vec_host(const std::string & name, std::vector<float> & out, std::string & err);
 
-    bool run_attn(const Qwen35Layer & L, int pos, std::string & err);
-    bool run_gdn(Qwen35Layer & L, int pos, std::string & err);
+    bool run_attn(const Qwen35Layer & L, int pos, int layer, std::string & err);
+    bool run_gdn(Qwen35Layer & L, int pos, int layer, std::string & err);
 
     const Gguf * gguf_ = nullptr;
     Device * dev_ = nullptr;

@@ -237,15 +237,15 @@ bool Qwen35Forward::load(const Gguf & gguf, Device & dev, int max_pos, std::stri
     return true;
 }
 
-bool Qwen35Forward::run_attn(const Qwen35Layer & L, int pos, std::string & err) {
+bool Qwen35Forward::run_attn(const Qwen35Layer & L, int pos, int layer, std::string & err) {
     const int q_head = head_dim_ * n_head_;
     const int kv = kv_dim_;
     const float scale = 1.f / std::sqrt(float(head_dim_));
 
     dev_->rmsnorm(*xb_, *L.attn_norm, *xnb_, n_embd_, rms_eps_);
-    dev_->gemv_all(*L.attn_qg, *xnb_, *qg_);
-    dev_->gemv_all(*L.attn_k, *xnb_, *kb_);
-    dev_->gemv_all(*L.attn_v, *xnb_, *vb_);
+    if (!gemv_ok(dev_->gemv_all(*L.attn_qg, *xnb_, *qg_), "attn_qg", layer, err)) return false;
+    if (!gemv_ok(dev_->gemv_all(*L.attn_k, *xnb_, *kb_), "attn_k", layer, err)) return false;
+    if (!gemv_ok(dev_->gemv_all(*L.attn_v, *xnb_, *vb_), "attn_v", layer, err)) return false;
 
     // Split fused q+gate (head-major: [q_h|g_h] per head).
     dev_->get(*qg_, qg_host_.data(), 0, size_t(qg_host_.size()) * 4);
@@ -292,21 +292,21 @@ bool Qwen35Forward::run_attn(const Qwen35Layer & L, int pos, std::string & err) 
     }
     dev_->set(*attn_out_, attn_out_host_.data(), 0, size_t(attn_out_host_.size()) * 4);
 
-    dev_->gemv_acc(*L.attn_output, 0, n_embd_, *attn_out_, *xb_);
+    if (!gemv_ok(dev_->gemv_acc(*L.attn_output, 0, n_embd_, *attn_out_, *xb_), "attn_output", layer, err)) return false;
 
     // FFN.
     dev_->rmsnorm(*xb_, *L.ffn_norm, *xnb_, n_embd_, rms_eps_);
-    dev_->gemv_all(*L.ffn_gate, *xnb_, *gate_s_);
-    dev_->gemv_all(*L.ffn_up, *xnb_, *up_);
+    if (!gemv_ok(dev_->gemv_all(*L.ffn_gate, *xnb_, *gate_s_), "ffn_gate", layer, err)) return false;
+    if (!gemv_ok(dev_->gemv_all(*L.ffn_up, *xnb_, *up_), "ffn_up", layer, err)) return false;
     dev_->silu_mul(*gate_s_, *up_, *mlp_mid_, n_ffn_);
-    dev_->gemv_acc(*L.ffn_down, 0, n_embd_, *mlp_mid_, *xb_);
+    if (!gemv_ok(dev_->gemv_acc(*L.ffn_down, 0, n_embd_, *mlp_mid_, *xb_), "ffn_down", layer, err)) return false;
 
     std::string ferr;
-    if (dev_->failed(ferr)) { err = "attn: " + ferr; return false; }
+    if (dev_->failed(ferr)) { err = "attn layer " + std::to_string(layer) + ": " + ferr; return false; }
     return true;
 }
 
-bool Qwen35Forward::run_gdn(Qwen35Layer & L, int pos, std::string & err) {
+bool Qwen35Forward::run_gdn(Qwen35Layer & L, int pos, int layer, std::string & err) {
     (void)pos;
     const int C = d_inner_ + 2 * n_group_ * d_state_;       // 8192
     const int q_dim = n_group_ * d_state_;                   // 2048
@@ -314,10 +314,10 @@ bool Qwen35Forward::run_gdn(Qwen35Layer & L, int pos, std::string & err) {
     const int v_dim = n_v_heads_ * head_v_dim_;               // 4096
 
     dev_->rmsnorm(*xb_, *L.attn_norm, *xnb_, n_embd_, rms_eps_);
-    dev_->gemv_all(*L.qkv, *xnb_, *gdn_qkv_);
-    dev_->gemv_all(*L.gate, *xnb_, *gdn_z_);
-    dev_->gemv_all(*L.ssm_alpha, *xnb_, *gdn_alpha_);
-    dev_->gemv_all(*L.ssm_beta, *xnb_, *gdn_beta_);
+    if (!gemv_ok(dev_->gemv_all(*L.qkv, *xnb_, *gdn_qkv_), "qkv", layer, err)) return false;
+    if (!gemv_ok(dev_->gemv_all(*L.gate, *xnb_, *gdn_z_), "gate", layer, err)) return false;
+    if (!gemv_ok(dev_->gemv_all(*L.ssm_alpha, *xnb_, *gdn_alpha_), "ssm_alpha", layer, err)) return false;
+    if (!gemv_ok(dev_->gemv_all(*L.ssm_beta, *xnb_, *gdn_beta_), "ssm_beta", layer, err)) return false;
 
     dev_->get(*gdn_qkv_, gdn_qkv_host_.data(), 0, size_t(gdn_qkv_host_.size()) * 4);
     dev_->get(*gdn_z_, gdn_z_host_.data(), 0, size_t(gdn_z_host_.size()) * 4);
@@ -449,17 +449,17 @@ bool Qwen35Forward::run_gdn(Qwen35Layer & L, int pos, std::string & err) {
         for (int j = 0; j < d_inner_; ++j) std::fprintf(stderr, " %.6f", gdn_out_host_[j]);
         std::fprintf(stderr, "\n");
     }
-    dev_->gemv_acc(*L.ssm_out, 0, n_embd_, *gdn_out_dev_, *xb_);
+    if (!gemv_ok(dev_->gemv_acc(*L.ssm_out, 0, n_embd_, *gdn_out_dev_, *xb_), "ssm_out", layer, err)) return false;
 
     // FFN.
     dev_->rmsnorm(*xb_, *L.ffn_norm, *xnb_, n_embd_, rms_eps_);
-    dev_->gemv_all(*L.ffn_gate, *xnb_, *gate_s_);
-    dev_->gemv_all(*L.ffn_up, *xnb_, *up_);
+    if (!gemv_ok(dev_->gemv_all(*L.ffn_gate, *xnb_, *gate_s_), "ffn_gate", layer, err)) return false;
+    if (!gemv_ok(dev_->gemv_all(*L.ffn_up, *xnb_, *up_), "ffn_up", layer, err)) return false;
     dev_->silu_mul(*gate_s_, *up_, *mlp_mid_, n_ffn_);
-    dev_->gemv_acc(*L.ffn_down, 0, n_embd_, *mlp_mid_, *xb_);
+    if (!gemv_ok(dev_->gemv_acc(*L.ffn_down, 0, n_embd_, *mlp_mid_, *xb_), "ffn_down", layer, err)) return false;
 
     std::string ferr;
-    if (dev_->failed(ferr)) { err = "gdn: " + ferr; return false; }
+    if (dev_->failed(ferr)) { err = "gdn layer " + std::to_string(layer) + ": " + ferr; return false; }
     return true;
 }
 
@@ -496,11 +496,12 @@ bool Qwen35Forward::run_range(const std::vector<int> & tokens, int start_pos,
             std::printf("\n");
         }
 
-        for (auto & L : layers_) {
+        for (int li = 0; li < int(layers_.size()); li++) {
+            Qwen35Layer & L = layers_[size_t(li)];
             if (L.gdn) {
-                if (!run_gdn(L, pos, err)) return false;
+                if (!run_gdn(L, pos, li, err)) return false;
             } else {
-                if (!run_attn(L, pos, err)) return false;
+                if (!run_attn(L, pos, li, err)) return false;
             }
             if (std::getenv("NW_QWEN35_DUMP_H")) {
                 std::vector<float> hb(n_embd_);
@@ -512,7 +513,7 @@ bool Qwen35Forward::run_range(const std::vector<int> & tokens, int start_pos,
         }
         if (logits && i + 1 == tokens.size()) {
             dev_->rmsnorm(*xb_, *output_norm_, *xnb_, n_embd_, rms_eps_);
-            dev_->gemv_all(tied_output_ ? *token_embd_w_ : *output_w_, *xnb_, *logits_b_);
+            if (!gemv_ok(dev_->gemv_all(tied_output_ ? *token_embd_w_ : *output_w_, *xnb_, *logits_b_), "lm_head", -1, err)) return false;
             logits->resize(size_t(n_vocab_));
             dev_->get(*logits_b_, logits->data(), 0, size_t(n_vocab_) * 4);
         }

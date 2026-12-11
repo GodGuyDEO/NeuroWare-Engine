@@ -416,7 +416,7 @@ private:
     bool moe_block(const Layer & L, const DeviceBuffer & xnb, DeviceBuffer & out,
                    DeviceBuffer & router, DeviceBuffer & gate, DeviceBuffer & up,
                    DeviceBuffer & gate_s, DeviceBuffer & mid, DeviceBuffer & down,
-                   std::string & err);
+                   int li, std::string & err);
     std::vector<float> moe_lg_, moe_acc_, moe_tmp_, moe_xs_, moe_ws_, moe_gs_, moe_us_;
     std::unique_ptr<DeviceBuffer> moe_gb_, moe_ub_, moe_db_, moe_acc_tmp_;
     bool run_range(const std::vector<int> & tokens, int start_pos,
