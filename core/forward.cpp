@@ -76,7 +76,14 @@ bool Forward::load(int mp, std::string & err) {
     if (tq0 && tq0->n_dims >= 2 && tq0->dims[1] > 0) {
         head_dim = int(tq0->dims[1]) / n_head;
     }
-    gguf.meta_f32(a + ".rope.freq_base", &rope_base);
+    // rope base defaults to 10000 when the GGUF omits rope.freq_base (a Llama 2
+    // GGUF ships llama.rope.dimension_count but no freq_base). Leaving it 0 made
+    // freq = 1/pow(0,..) = inf and every logit NaN. Also accept the "rope.theta"
+    // key used by some GGUF writers.
+    rope_base = 10000.0f;
+    if (!gguf.meta_f32(a + ".rope.freq_base", &rope_base) || rope_base == 0.0f)
+        gguf.meta_f32(a + ".rope.theta", &rope_base);
+    if (rope_base == 0.0f) rope_base = 10000.0f;
     gguf.meta_f32(a + ".attention.layer_norm_rms_epsilon", &rms_eps);
 
     // Fixed unit-norm 2D projection of the residual stream (for the vector helix).
@@ -306,7 +313,10 @@ bool Forward::load_lfm3(int mp, std::string & err) {
         n_kv_head = int(v);
     }
     if (!gguf.meta_f32(a + ".attention.layer_norm_rms_epsilon", &rms_eps)) rms_eps = 1e-5f;
-    gguf.meta_f32(a + ".rope.freq_base", &rope_base);
+    rope_base = 10000.0f;
+    if (!gguf.meta_f32(a + ".rope.freq_base", &rope_base) || rope_base == 0.0f)
+        gguf.meta_f32(a + ".rope.theta", &rope_base);
+    if (rope_base == 0.0f) rope_base = 10000.0f;
     gguf.meta_f32(a + ".rope.freq_base_swa", &rope_base_swa);
     if (rope_base_swa == 0.0f) rope_base_swa = 10000.0f;
 
