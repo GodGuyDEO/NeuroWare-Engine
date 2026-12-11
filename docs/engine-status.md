@@ -210,5 +210,6 @@ cos 1.0000000000 / top1 match at L=1/16/64, and vs the HF oracle at L=64/424
 aliases `out` as both input and output, which the CUDA elementwise `mul`
 misread (block-0 hid1 diverged) — `CudaDevice::silu_mul` is now a fused
 non-aliased kernel. Known limits: single-device (no multi-GPU pooling yet),
-fp32 dequantized weights resident (not native-quant GEMV), and it must clear
-the HF oracle, not just CPU agreement.
+and it must clear the HF oracle, not just CPU agreement. Weights are
+packed/native-quant by default (Q2_K/Q3_K/IQ4_NL/BF16 dequant on device);
+`NW_NATIVE_QUANT=1` opts into the fp32 dequantized path.
