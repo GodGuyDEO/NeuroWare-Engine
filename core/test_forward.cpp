@@ -73,7 +73,12 @@ int main(int argc, char ** argv) {
         fwrite(lc.data(), sizeof(float), lc.size(), f); fclose(f);
     }
     printf("device agreement: max_rel=%.4g  argmax %s\n", rel, (ac == ag) ? "MATCH" : "DIFFER");
-    const bool ok = (rel < 2e-2) && (ac == ag);
+    // NaN/inf must not pass as agreement: both devices can be NaN and still
+    // report max_rel=0 / argmax MATCH.
+    const bool finite = std::all_of(lc.begin(), lc.end(), [](float v){ return std::isfinite(v); })
+                    && std::all_of(lg.begin(), lg.end(), [](float v){ return std::isfinite(v); });
+    if (!finite) printf("NON-FINITE logits (NaN/inf) — refusing ALL OK\n");
+    const bool ok = finite && (rel < 2e-2) && (ac == ag);
     printf("%s\n", ok ? "ALL OK" : "MISMATCH");
     return ok ? 0 : 1;
 }
