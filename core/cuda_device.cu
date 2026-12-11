@@ -25,6 +25,8 @@ static uint32_t cb_block_elems(Type t) {
         case Type::Q8_0: case Type::Q8_1: return 32;
         case Type::Q2_K: case Type::Q3_K: case Type::Q4_K: case Type::Q5_K: case Type::Q6_K:
             return 256;
+        case Type::IQ4_NL:
+            return 32;
         default: return 1;
     }
 }
@@ -35,6 +37,7 @@ static size_t cb_block_bytes(Type t) {
         case Type::Q5_1: return 24; case Type::Q8_0: return 34;
         case Type::Q2_K: return 84; case Type::Q3_K: return 110; case Type::Q4_K: return 144;
         case Type::Q5_K: return 176; case Type::Q6_K: return 210;
+        case Type::IQ4_NL: return 18;
         default: return 0;
     }
 }
@@ -48,6 +51,10 @@ static int cb_shader_mode(Type t) {
         case Type::Q5_0: return 3; case Type::Q8_0: return 4; case Type::Q4_K: return 5;
         case Type::Q5_K: return 6; case Type::Q6_K: return 7; case Type::Q4_1: return 8;
         case Type::Q5_1: return 9;
+        case Type::BF16: return 13;
+        case Type::Q2_K: return 10;
+        case Type::Q3_K: return 11;
+        case Type::IQ4_NL: return 12;
         default: return -1;
     }
 }
@@ -121,6 +128,53 @@ __device__ float dequant_one_dev(const uint8_t* base, int k, Type t) {
     case Type::Q4_K: { const uint8_t* b=base+size_t(k/256)*144; float d=fp16_to_fp32_dev(le16_dev(b)); float mn=fp16_to_fp32_dev(le16_dev(b+2)); int e=k%256; int g=e/32, r=e%32; int sc,m; scale_min_k4_dev(g,b+4,&sc,&m); uint8_t byte=b[16+(g/2)*32+r]; int q=(g&1)?int(byte>>4):int(byte&0xF); return (d*float(sc))*float(q)-mn*float(m); }
     case Type::Q5_K: { const uint8_t* b=base+size_t(k/256)*176; float d=fp16_to_fp32_dev(le16_dev(b)); float mn=fp16_to_fp32_dev(le16_dev(b+2)); int e=k%256; int g=e/32,r=e%32; int sc,m; scale_min_k4_dev(g,b+4,&sc,&m); float d1=d*float(sc), m1=mn*float(m); uint32_t u1=1u<<(2*(g/2)); uint32_t u2=2u<<(2*(g/2)); uint8_t byte=b[48+(g/2)*32+r]; uint8_t qb=b[16+r]; int q; if((g&1)==0) q=int((byte&0xF)|((qb&u1)?16:0)); else q=int((byte>>4)|((qb&u2)?16:0)); return d1*float(q)-m1; }
     case Type::Q6_K: { const uint8_t* b=base+size_t(k/256)*210; float d=fp16_to_fp32_dev(le16_dev(b+208)); int e=k%256; int h=e/128,l=e%128; int q4=l/32,m=l%32; int qlb=h*64+(q4&1)*32+m; int qhb=h*32+m; int scb=h*8+q4*2+(m/16); uint8_t qlv=b[qlb]; uint8_t qhv=b[128+qhb]; int scv=(int)((int8_t)b[192+scb]); int q=int((qlv>>(4*(q4>>1)))&0xF) | int(((qhv>>(2*q4))&3)<<4); return d*float(scv)*float(q-32); }
+    case Type::Q2_K: {                       // ggml dequantize_row_q2_K (d, dmin, scales[16], qs[64])
+        const uint8_t* b = base + size_t(k / 256) * 84;
+        // ggml block_q2_K: scales[16]@0, qs[64]@16, d/min fp16@80/82
+        const uint8_t* sc = b + 0;
+        const uint8_t* qs = b + 16;
+        const float d  = fp16_to_fp32_dev(le16_dev(b + 80));
+        const float mn = fp16_to_fp32_dev(le16_dev(b + 82));
+        const int e = k % 256, ni = e / 128, rem = e % 128;
+        const int j = rem / 32, half = (rem / 16) % 2, l = rem % 16;
+        const int si = ni * 8 + j * 2 + half;
+        const float dl = d * float(sc[si] & 0xF);
+        const float ml = mn * float(sc[si] >> 4);
+        const uint8_t qb = qs[ni * 32 + l + half * 16];
+        const int q2 = int((qb >> (2 * j)) & 3);
+        return dl * float(q2) - ml;
+    }
+    case Type::Q3_K: {                       // ggml dequantize_row_q3_K per-element (matches block loop)
+        const uint8_t* b = base + size_t(k / 256) * 110;
+        const float d = fp16_to_fp32_dev(le16_dev(b + 108));
+        const uint8_t* qs = b + 32; const uint8_t* hm = b + 0;
+        uint32_t aux[4] = {0,0,0,0};
+        aux[0] = le32_dev(b + 96); aux[1] = le32_dev(b + 100); aux[2] = le32_dev(b + 104);
+        uint32_t tmp = aux[2];
+        aux[2] = ((aux[0]>>4)&0x0f0f0f0fu)|(((tmp>>4)&0x03030303u)<<4);
+        aux[3] = ((aux[1]>>4)&0x0f0f0f0fu)|(((tmp>>6)&0x03030303u)<<4);
+        aux[0] = (aux[0]&0x0f0f0f0fu)|(((tmp>>0)&0x03030303u)<<4);
+        aux[1] = (aux[1]&0x0f0f0f0fu)|(((tmp>>2)&0x03030303u)<<4);
+        const int8_t* sc = reinterpret_cast<const int8_t*>(aux);
+        const int e = k % 256, ni = e / 128, rem = e % 128;
+        const int j = rem / 32, half = (rem / 16) % 2, l = rem % 16;
+        const int si = ni * 8 + j * 2 + half;
+        const float dl = d * float(sc[si] - 32);
+        const uint8_t qb = qs[ni * 32 + l + half * 16];
+        const int q3 = int((qb >> (2 * j)) & 3);
+        const int hbit = int((hm[l + half * 16] & (1 << (j + ni * 4))) ? 0 : 4);  // mask carried across ni halves
+        return dl * (float(q3) - float(hbit));
+    }
+    case Type::IQ4_NL: {                     // ggml dequantize_row_iq4_nl (d fp16, qs[16], 32 elems/block)
+        const uint8_t* b = base + size_t(k / 32) * 18;
+        const float d = fp16_to_fp32_dev(le16_dev(b));
+        const uint8_t* qs = b + 2;
+        const int p = k % 32;
+        const uint8_t byte = qs[p / 2];
+        const int nib = (p & 1) ? int(byte >> 4) : int(byte & 0xF);
+        static const int8_t kv[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+        return d * float(kv[nib]);
+    }
     default: return 0.0f;
     }
 }
@@ -366,7 +420,7 @@ public:
     explicit CudaDevice(int dev_index = 0) : dev_(dev_index) {
         cudaSetDevice(dev_);
         if (cudaStreamCreate(&stream_) != cudaSuccess) { fprintf(stderr, "cudaStreamCreate failed\n"); stream_ = nullptr; }
-        native_quant_ = getenv("NW_NATIVE_QUANT") != nullptr;
+        native_quant_ = getenv("NW_NATIVE_QUANT") == nullptr;  // packed by default; NW_NATIVE_QUANT opts into the fp32 path
         cudaDeviceProp p; cudaGetDeviceProperties(&p, dev_);
         printf("[cuda] device %d: %s sm_%d%d, %d SMs, %.1f GiB\n", dev_, p.name, p.major, p.minor,
                p.multiProcessorCount, p.totalGlobalMem / (1024.0*1024.0*1024.0));
@@ -466,7 +520,7 @@ public:
         return it == gpu_w_.end() ? nullptr : it->second;
     }
 
-    void gemv(const WeightMatrix& w, int row0, int rows, const DeviceBuffer& x, DeviceBuffer& y) override {
+    int gemv(const WeightMatrix& w, int row0, int rows, const DeviceBuffer& x, DeviceBuffer& y) override {
         bind();
         if (native_quant_) {
             auto it = gpu_packed_.find(w.native);
@@ -475,16 +529,17 @@ public:
                 gemv_packed_kernel<<<rows, kBlock, 0, stream_>>>(it->second, (const float*)x.cuda_buf,
                                  (float*)y.cuda_buf, row0, rows, w.K, w.type, row_bytes);
                 check(cudaGetLastError(), "gemv packed launch");
-                return;
+                return 0;
             }
         }
         float* W = gpu_w(w);
-        if (!W) { fprintf(stderr, "cuda gemv: no gpu weight for native %p\n", w.native); return; }
+        if (!W) { fprintf(stderr, "cuda gemv: no gpu weight for native %p\n", w.native); return 1; }
         int grid = rows;
         gemv_kernel<<<grid, kBlock, 0, stream_>>>(W, (const float*)x.cuda_buf, (float*)y.cuda_buf, row0, rows, w.K);
         check(cudaGetLastError(), "gemv launch");
+        return 0;
     }
-    void gemv_acc(const WeightMatrix& w, int row0, int rows, const DeviceBuffer& x, DeviceBuffer& y) override {
+    int gemv_acc(const WeightMatrix& w, int row0, int rows, const DeviceBuffer& x, DeviceBuffer& y) override {
         bind();
         if (native_quant_) {
             auto it = gpu_packed_.find(w.native);
@@ -493,13 +548,14 @@ public:
                 gemv_acc_packed_kernel<<<rows, kBlock, 0, stream_>>>(it->second, (const float*)x.cuda_buf,
                                  (float*)y.cuda_buf, row0, rows, w.K, w.type, row_bytes);
                 check(cudaGetLastError(), "gemv_acc packed launch");
-                return;
+                return 0;
             }
         }
         float* W = gpu_w(w);
-        if (!W) { fprintf(stderr, "cuda gemv_acc: no gpu weight\n"); return; }
+        if (!W) { fprintf(stderr, "cuda gemv_acc: no gpu weight\n"); return 1; }
         gemv_acc_kernel<<<rows, kBlock, 0, stream_>>>(W, (const float*)x.cuda_buf, (float*)y.cuda_buf, row0, rows, w.K);
         check(cudaGetLastError(), "gemv_acc launch");
+        return 0;
     }
 
     void rmsnorm(const DeviceBuffer& x, const DeviceBuffer& w, DeviceBuffer& y, int n, float eps) override {

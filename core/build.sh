@@ -57,5 +57,11 @@ if [ "$1" = "--cuda" ]; then
     exec /tmp/nw-test-cuda-logits "$@"
 fi
 
+if [ "$1" = "--cpu" ]; then
+    shift
+    build test-cpu-logits "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/test_cpu_logits.cpp" || exit 1
+    exec /tmp/nw-test-cpu-logits "$@"
+fi
+
 build test-core "$HERE/engine.cpp" "$HERE/test_core.cpp"
 /tmp/nw-test-core "$@"
