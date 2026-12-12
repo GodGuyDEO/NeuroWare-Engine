@@ -38,7 +38,7 @@ if [ "$1" = "--all" ]; then
     build test-partial "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/test_partial_recompute.cpp"
     build test-qwen35-inspect "$HERE/engine.cpp" "$HERE/test_qwen35_inspect.cpp"
     build test-qwen35-forward "$HERE/engine.cpp" "$HERE/qwen35.cpp" "$HERE/tokenizer.cpp" "$HERE/test_qwen35_forward.cpp"
-    build gen          "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/tokenizer.cpp" "$HERE/generate.cpp"
+    build gen          "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/tokenizer.cpp" "$HERE/generate.cpp" "$HERE/gen_cuda_stub.cpp"
     build bench        "$HERE/engine.cpp" "$HERE/bench.cpp"
     # Shared lib for the Python RCE KV adapter (ctypes).
     $CXX $FLAGS -shared -fPIC "$HERE/engine.cpp" "$HERE/forward.cpp" "$HERE/tokenizer.cpp" "$HERE/nwkv_shim.cpp" -o /tmp/libnwkvshim.so -ldl

@@ -401,6 +401,8 @@ struct Forward {
     bool forward(const std::vector<int> & tokens, std::vector<float> & logits, std::string & err);
     bool prefill(const std::vector<int> & prompt, std::vector<float> * logits, std::string & err);
     bool step(int token, std::vector<float> & logits, std::string & err);
+    bool prefill_argmax(const std::vector<int> & prompt, int & next, std::string & err);
+    bool step_argmax(int token, int & next, std::string & err);
     void reset();
     // Rebuild the KV tier from the token history up to the block starting at
     // `start` (the block becomes the newest, resident block and is pinned).
@@ -420,7 +422,8 @@ private:
     std::vector<float> moe_lg_, moe_acc_, moe_tmp_, moe_xs_, moe_ws_, moe_gs_, moe_us_;
     std::unique_ptr<DeviceBuffer> moe_gb_, moe_ub_, moe_db_, moe_acc_tmp_;
     bool run_range(const std::vector<int> & tokens, int start_pos,
-                   std::vector<float> * logits, std::string & err, bool record = true);
+                   std::vector<float> * logits, std::string & err, bool record = true,
+                   int* argmax_token = nullptr);
     bool load_lfm3(int max_pos, std::string & err);
     bool run_range_lfm3(const std::vector<int> & tokens, int start_pos,
                         std::vector<float> * logits, std::string & err, bool record);

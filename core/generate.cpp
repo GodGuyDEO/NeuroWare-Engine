@@ -37,6 +37,7 @@ int main(int argc, char ** argv) {
     bool show_tokens = false;
     int topn = 0;                      // >0 => print the top-N logits at each step
     int force_cpu = false;
+    int force_cuda = 0;
     std::vector<std::string> positional;
     for (int i = 1; i < argc; i++) {
         const char * a = argv[i];
@@ -53,6 +54,7 @@ int main(int argc, char ** argv) {
         else if (!strcmp(a, "--topn")) { topn = atoi(val("--topn")); }
         else if (!strcmp(a, "--tokens")) { show_tokens = true; }
         else if (!strcmp(a, "--cpu")) { force_cpu = true; }
+        else if (!strcmp(a, "--cuda")) { force_cuda = 1; }
         else if (a[0] == '-') { fprintf(stderr, "unknown flag %s\n", a); return 2; }
         else { positional.emplace_back(a); }
     }
@@ -73,6 +75,7 @@ int main(int argc, char ** argv) {
 
     std::unique_ptr<nw::Device> dev;
     if (force_cpu) { dev = nw::make_cpu_device(); }
+    else if (force_cuda) { dev = nw::make_cuda_device(0); if (!dev) { fprintf(stderr, "CUDA: %s\n", err.c_str()); return 2; } }
     else { dev = nw::make_gl_device(err); if (!dev) { fprintf(stderr, "GL: %s\n", err.c_str()); return 2; } }
 
     nw::Forward f(*dev, g);
@@ -110,15 +113,12 @@ int main(int argc, char ** argv) {
            ids.size(), t_tok * 1e3, rt_ok ? "exact" : "LOSSY");
 
     // ---- prefill + decode loop ------------------------------------------
-    std::vector<float> logits;
-    const double t_pre0 = now_s();
-    if (!f.prefill(ids, &logits, err)) { fprintf(stderr, "prefill: %s\n", err.c_str()); return 2; }
-    const double t_pre = now_s() - t_pre0;
-
+    const bool dev_am = force_cuda && (opts.temperature <= 0.0f) && (topn <= 0) &&
+                        (std::getenv("NW_FORCE_HOST_SAMPLE") == nullptr);
     if (seed) { opts.rng_seed = uint64_t(seed); }
     std::vector<int> out;
     std::string text;
-    double t_gen = 0.0;
+    double t_gen = 0.0, t_pre = 0.0;
     // Print the top-N of every step's logits, so a divergence from another
     // engine can be located by POSITION rather than guessed at.
     auto emit_top = [&](const std::vector<float> & lg, int step) {
@@ -137,20 +137,41 @@ int main(int argc, char ** argv) {
     // Wall-clock split of the decode loop, so the forward's own accounting can be
     // reconciled against what the user actually waits for.
     double t_step = 0.0, t_sample = 0.0;
-    int nx = nw::sample(logits, opts);
-    t_sample += now_s() - t_gen0;
     int step_no = 0;
-    while (int(out.size()) < n_gen && nx != eos) {
-        emit_top(logits, step_no++);
+    int nx = -1;
+    if (dev_am) {
+        // Greedy, no top-N: device-side argmax, 4-byte result, no 608 KB logits D2H.
+        const double _p0 = now_s();
+        if (!f.prefill_argmax(ids, nx, err)) { fprintf(stderr, "prefill: %s\n", err.c_str()); return 2; }
+        t_pre = now_s() - _p0;
         out.push_back(nx);
-        if (int(out.size()) >= n_gen) { break; }
-        const double _s0 = now_s();
-        if (!f.step(nx, logits, err)) { fprintf(stderr, "step: %s\n", err.c_str()); return 2; }
-        const double _s1 = now_s();
+        while (int(out.size()) < n_gen && nx != eos) {
+            if (int(out.size()) >= n_gen) break;
+            const double _s0 = now_s();
+            int nx2;
+            if (!f.step_argmax(nx, nx2, err)) { fprintf(stderr, "step: %s\n", err.c_str()); return 2; }
+            const double _s1 = now_s();
+            nx = nx2; out.push_back(nx);
+            t_step += _s1 - _s0;
+        }
+    } else {
+        std::vector<float> logits;
+        const double _p0 = now_s();
+        if (!f.prefill(ids, &logits, err)) { fprintf(stderr, "prefill: %s\n", err.c_str()); return 2; }
+        t_pre = now_s() - _p0;
         nx = nw::sample(logits, opts);
-        const double _s2 = now_s();
-        t_step += _s1 - _s0;
-        t_sample += _s2 - _s1;
+        while (int(out.size()) < n_gen && nx != eos) {
+            emit_top(logits, step_no++);
+            out.push_back(nx);
+            if (int(out.size()) >= n_gen) break;
+            const double _s0 = now_s();
+            if (!f.step(nx, logits, err)) { fprintf(stderr, "step: %s\n", err.c_str()); return 2; }
+            const double _s1 = now_s();
+            nx = nw::sample(logits, opts);
+            const double _s2 = now_s();
+            t_step += _s1 - _s0;
+            t_sample += _s2 - _s1;
+        }
     }
     t_gen = now_s() - t_gen0;
     text = tok.decode(out);

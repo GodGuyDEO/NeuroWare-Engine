@@ -13,6 +13,12 @@
 #include <unordered_map>
 #include <string>
 #include <cstdio>
+#include <cstdlib>
+
+static void nw_log_memcpy(const char * tag, size_t n, cudaMemcpyKind kind) {
+    if (getenv("NW_MEMCPY_LOG"))
+        fprintf(stderr, "NW_MEMCPY %-30s bytes=%zu kind=%d\n", tag, n, (int)kind);
+}
 
 namespace nw {
 
@@ -202,6 +208,136 @@ __global__ void gemv_acc_packed_kernel(const uint8_t* __restrict__ W, const floa
     acc = blockReduceSum(acc, shared);
     if (threadIdx.x == 0) y[row0 + n] = y[row0 + n] + (float)acc;
 }
+
+// ---------------------------------------------------------------------------
+// Row-tiled packed GEMV: TILE output rows per block, x staged in shared memory,
+// one warp per row. Removes the one-block-per-row scheduling tax (lm_head's
+// 151936 rows). Q4_K/Q2_K only; NW_GEMV_TILE=0 or other types use the old
+// one-row kernel. Double accumulation, same numerics as the original.
+// ---------------------------------------------------------------------------
+template <Type T>
+__device__ __forceinline__ float dequant_tile(const uint8_t* base, int k) {
+    if constexpr (T == Type::Q4_K) {
+        const uint8_t* b = base + size_t(k / 256) * 144;
+        float d = fp16_to_fp32_dev(le16_dev(b));
+        float mn = fp16_to_fp32_dev(le16_dev(b + 2));
+        int e = k % 256, g = e / 32, r = e % 32;
+        int sc, m; scale_min_k4_dev(g, b + 4, &sc, &m);
+        uint8_t byte = b[16 + (g / 2) * 32 + r];
+        int q = (g & 1) ? int(byte >> 4) : int(byte & 0xF);
+        return (d * float(sc)) * float(q) - mn * float(m);
+    } else if constexpr (T == Type::Q2_K) {
+        const uint8_t* b = base + size_t(k / 256) * 84;
+        const uint8_t* sc = b;
+        const uint8_t* qs = b + 16;
+        const float d = fp16_to_fp32_dev(le16_dev(b + 80));
+        const float mn = fp16_to_fp32_dev(le16_dev(b + 82));
+        const int e = k % 256, ni = e / 128, rem = e % 128;
+        const int j = rem / 32, half = (rem / 16) % 2, l = rem % 16;
+        const int si = ni * 8 + j * 2 + half;
+        const float dl = d * float(sc[si] & 0xF);
+        const float ml = mn * float(sc[si] >> 4);
+        const uint8_t qb = qs[ni * 32 + l + half * 16];
+        const int q2 = int((qb >> (2 * j)) & 3);
+        return dl * float(q2) - ml;
+    } else if constexpr (T == Type::Q8_0) {
+        const uint8_t* b = base + size_t(k / 32) * 34;
+        float d = fp16_to_fp32_dev(le16_dev(b));
+        return d * float((int8_t)b[2 + (k % 32)]);
+    } else {
+        return dequant_one_dev(base, k, T);
+    }
+}
+
+// 256-thread block, TILE output rows per block. Each thread owns a strided K
+// slice and accumulates TILE partial sums in registers (one x[k] load reused for
+// all TILE rows), then a TILE-wide warp+block reduction. Block scheduling is
+// amortized TILEx while per-row parallelism stays 256 threads.
+template <int TILE, Type T>
+__global__ void gemv_packed_tiled_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
+                                        float* __restrict__ y, int row0, int rows, int K,
+                                        int row_bytes) {
+    __shared__ double warp[8][TILE];
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    double acc[TILE];
+    #pragma unroll
+    for (int r = 0; r < TILE; r++) acc[r] = 0.0;
+    for (int k = tid; k < K; k += 256) {
+        const float xv = x[k];
+        #pragma unroll
+        for (int r = 0; r < TILE; r++) {
+            const int row = blockIdx.x * TILE + r;
+            if (row < rows)
+                acc[r] += (double)dequant_tile<T>(W + (size_t)(row0 + row) * row_bytes, k) * (double)xv;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < TILE; r++) {
+        double v = acc[r];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if (lane == 0) warp[wid][r] = v;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        #pragma unroll
+        for (int r = 0; r < TILE; r++) {
+            double v = (tid < 8) ? warp[tid][r] : 0.0;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+            if (tid == 0) {
+                const int row = blockIdx.x * TILE + r;
+                if (row < rows) y[row0 + row] = (float)v;
+            }
+        }
+    }
+}
+
+template <int TILE, Type T>
+__global__ void gemv_acc_packed_tiled_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
+                                            float* __restrict__ y, int row0, int rows, int K,
+                                            int row_bytes) {
+    __shared__ double warp[8][TILE];
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    double acc[TILE];
+    #pragma unroll
+    for (int r = 0; r < TILE; r++) acc[r] = 0.0;
+    for (int k = tid; k < K; k += 256) {
+        const float xv = x[k];
+        #pragma unroll
+        for (int r = 0; r < TILE; r++) {
+            const int row = blockIdx.x * TILE + r;
+            if (row < rows)
+                acc[r] += (double)dequant_tile<T>(W + (size_t)(row0 + row) * row_bytes, k) * (double)xv;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < TILE; r++) {
+        double v = acc[r];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if (lane == 0) warp[wid][r] = v;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        #pragma unroll
+        for (int r = 0; r < TILE; r++) {
+            double v = (tid < 8) ? warp[tid][r] : 0.0;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+            if (tid == 0) {
+                const int row = blockIdx.x * TILE + r;
+                if (row < rows) y[row0 + row] += (float)v;
+            }
+        }
+    }
+}
+
+static int gemv_tile_rows() {
+    const char* e = getenv("NW_GEMV_TILE");
+    return e ? atoi(e) : 0;  // 0 (default) = old one-row kernel; 8/16 = tiled
+}
+
 
 // debug: dequantize one packed row on-device via dequant_one_dev (CPU comparison)
 __global__ void dq_row_kernel(const uint8_t* __restrict__ packed, float* __restrict__ out, int K, Type t) {
@@ -402,12 +538,73 @@ __global__ void attn_vsum_mh_kernel(const float* __restrict__ probs, const float
 // ---------------------------------------------------------------------------
 static constexpr int kBlock = 256;
 
+// Q5_0 specialized one-row GEMV: 256 threads, one row per block, same access
+// pattern as the old one-row kernel (good weight locality) but with the Q5_0
+// dequant inlined (no per-element runtime switch). 22-byte stride is unaligned,
+// so component loads; qn is a byte load per lane.
+template <bool ACC>
+__global__ void gemv_packed_q50_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
+                                      float* __restrict__ y, int row0, int rows, int K) {
+    const int n = blockIdx.x;
+    const uint8_t* w = W + (size_t)(row0 + n) * ((size_t)(K >> 5) * 22);
+    double acc = 0.0;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) {
+        const uint8_t* b = w + (size_t(k >> 5)) * 22;
+        const float d = fp16_to_fp32_dev(le16_dev(b));
+        const uint32_t qh = le32_dev(b + 2);
+        const int e = k & 31, j = e & 15;
+        const uint8_t byte = b[6 + j];
+        int q;
+        if (e < 16) { const uint32_t xh = ((qh >> j) << 4) & 0x10u; q = int((byte & 0xF) | xh); }
+        else        { const uint32_t xh = ((qh >> (j + 12)) & 0x10u); q = int((byte >> 4) | xh); }
+        acc += (double)d * (double)(q - 16) * (double)x[k];
+    }
+    __shared__ double shared[32];
+    acc = blockReduceSum(acc, shared);
+    if (threadIdx.x == 0) { if (ACC) y[row0 + n] += (float)acc; else y[row0 + n] = (float)acc; }
+}
+
+static bool q50_new() { const char* e = getenv("NW_GEMV_Q50"); return e && atoi(e) != 0; }
+
+    
+// Device-side greedy argmax over a vocab row: one block, grid-stride,
+// (value,index) reduction keeping the lowest index on ties (matches the host
+// sample_greedy strict-> first-max). Writes 4 bytes; no full logits D2H.
+__global__ void argmax_kernel(const float* __restrict__ logits, int* __restrict__ out, int n) {
+    float bv = -INFINITY; int bi = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = logits[i];
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, bv, o);
+        int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sbv[32]; __shared__ int sbi[32];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) { sbv[warp] = bv; sbi[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        int nwarp = blockDim.x >> 5;
+        bv = (lane < nwarp) ? sbv[lane] : -INFINITY;
+        bi = (lane < nwarp) ? sbi[lane] : 0;
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, bv, o);
+            int oi = __shfl_down_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) *out = bi;
+    }
+}
+
 class CudaDevice final : public Device {
     int dev_ = 0;                      // pinned GPU index
     cudaStream_t stream_ = nullptr;     // per-device stream (created in ctor)
     std::unordered_map<const uint8_t*, float*> gpu_w_;  // native -> device fp32 weights (N*K)
     std::unordered_map<const uint8_t*, uint8_t*> gpu_packed_;  // native -> device packed gguf bytes (native-quant)
     bool native_quant_ = false;                                  // use packed GEMV (no fp32 materialization)
+    int* argmax_dev_ = nullptr;                     // 4-byte device slot for argmax result
 
     static void check(cudaError_t e, const char* what) {
         if (e != cudaSuccess) { fprintf(stderr, "CUDA error in %s: %s\n", what, cudaGetErrorString(e)); }
@@ -425,6 +622,15 @@ public:
         printf("[cuda] device %d: %s sm_%d%d, %d SMs, %.1f GiB\n", dev_, p.name, p.major, p.minor,
                p.multiProcessorCount, p.totalGlobalMem / (1024.0*1024.0*1024.0));
     }
+    int argmax_device(const DeviceBuffer & logits, int n_vocab) override {
+        bind();
+        if (!argmax_dev_) { check(cudaMalloc(&argmax_dev_, 4), "argmax buf"); }
+        argmax_kernel<<<1, 1024, 0, stream_>>>((const float*)logits.cuda_buf, argmax_dev_, n_vocab);
+        check(cudaGetLastError(), "argmax launch");
+        int tok = -1;
+        check(cudaMemcpy(&tok, argmax_dev_, 4, cudaMemcpyDeviceToHost), "argmax D2H");
+        return tok;
+    }
     ~CudaDevice() override {
         bind();
         if (stream_) cudaStreamDestroy(stream_);
@@ -432,6 +638,7 @@ public:
         gpu_w_.clear();
         for (auto& kv : gpu_packed_) if (kv.second) cudaFree(kv.second);
         gpu_packed_.clear();
+        if (argmax_dev_) { cudaFree(argmax_dev_); argmax_dev_ = nullptr; }
     }
     std::string name() const override { return "CUDA(sm_75)"; }
     int device_index() const { return dev_; }
@@ -445,10 +652,12 @@ public:
         size_t row = native_row_bytes(t, K);
         uint8_t* d_in = nullptr; float* d_out = nullptr;
         check(cudaMalloc(&d_in, row), "dq in"); check(cudaMalloc(&d_out, sizeof(float)*K), "dq out");
+        nw_log_memcpy("dq H2D", row, cudaMemcpyHostToDevice);
         check(cudaMemcpy(d_in, packed, row, cudaMemcpyHostToDevice), "dq H2D");
         int threads=256, blocks=(K+threads-1)/threads;
         dq_row_kernel<<<blocks, threads, 0, stream_>>>(d_in, d_out, K, t);
         check(cudaGetLastError(), "dq launch");
+        nw_log_memcpy("dq D2H", sizeof(float)*K, cudaMemcpyDeviceToHost);
         check(cudaMemcpy(out.data(), d_out, sizeof(float)*K, cudaMemcpyDeviceToHost), "dq D2H");
         cudaFree(d_in); cudaFree(d_out);
         return out;
@@ -465,12 +674,14 @@ public:
         bind();
         if (n == 0) return;
         // blocking (CPU set was synchronous): keeps ordering obvious.
+        nw_log_memcpy("set H2D", n, cudaMemcpyHostToDevice);
         check(cudaMemcpy((uint8_t*)b.cuda_buf + off, src, n, cudaMemcpyHostToDevice), "set H2D");
     }
     void get(const DeviceBuffer& b, void* dst, size_t off, size_t n) const override {
         bind();
         if (n == 0) return;
         // blocking: the caller reads the result immediately (final logits).
+        nw_log_memcpy("get D2H", n, cudaMemcpyDeviceToHost);
         check(cudaMemcpy(dst, (uint8_t*)b.cuda_buf + off, n, cudaMemcpyDeviceToHost), "get D2H");
     }
     // Make pending device work visible before the caller reads back.
@@ -492,6 +703,7 @@ public:
             uint8_t* dev_p = nullptr;
             if (bytes > 0) {
                 check(cudaMalloc(&dev_p, bytes), "pack_weights packed alloc");
+                nw_log_memcpy("pack packed", bytes, cudaMemcpyHostToDevice);
                 check(cudaMemcpy(dev_p, src, bytes, cudaMemcpyHostToDevice), "pack_weights packed upload");
             }
             gpu_packed_[src] = dev_p;
@@ -509,6 +721,7 @@ public:
         float* dev_w = nullptr;
         if (size_t(K) * N > 0) {
             check(cudaMalloc(&dev_w, sizeof(float) * size_t(K) * N), "pack_weights alloc");
+            nw_log_memcpy("pack fp32", sizeof(float) * size_t(K) * N, cudaMemcpyHostToDevice);
             check(cudaMemcpy(dev_w, w->deq.data(), sizeof(float) * size_t(K) * N, cudaMemcpyHostToDevice), "pack_weights upload");
         }
         gpu_w_[src] = dev_w;  // key by the GGUF tensor pointer
@@ -520,17 +733,53 @@ public:
         return it == gpu_w_.end() ? nullptr : it->second;
     }
 
+
+int launch_packed(const uint8_t* Wp, const WeightMatrix& w, const DeviceBuffer& x, DeviceBuffer& y,
+                      int row0, int rows, bool acc) {
+        if (w.type == Type::Q5_0 && (w.K % 32 == 0) && q50_new()) {
+            const float* xp = (const float*)x.cuda_buf; float* yp = (float*)y.cuda_buf;
+            if (acc) gemv_packed_q50_kernel<true><<<rows, 256, 0, stream_>>>(Wp, xp, yp, row0, rows, w.K);
+            else     gemv_packed_q50_kernel<false><<<rows, 256, 0, stream_>>>(Wp, xp, yp, row0, rows, w.K);
+            check(cudaGetLastError(), acc ? "gemv_q50 acc launch" : "gemv_q50 launch");
+            return 0;
+        }
+        const int tile = gemv_tile_rows();
+        const bool can_tile = tile > 0 && (w.type == Type::Q4_K || w.type == Type::Q2_K || w.type == Type::Q8_0)
+                             && size_t(w.K) * sizeof(float) <= 48 * 1024;
+        if (can_tile) {
+            const int grid = (rows + tile - 1) / tile;
+            const int rb = int(native_row_bytes(w.type, w.K));
+            const float* xp = (const float*)x.cuda_buf;
+            float* yp = (float*)y.cuda_buf;
+            #define DISPATCH_TILE(TILE)                                                              \
+                if (w.type == Type::Q4_K) {                                                          \
+                    if (acc) gemv_acc_packed_tiled_kernel<TILE, Type::Q4_K><<<grid, 256, 0, stream_>>>(Wp, xp, yp, row0, rows, w.K, rb); \
+                    else     gemv_packed_tiled_kernel<TILE, Type::Q4_K><<<grid, 256, 0, stream_>>>(Wp, xp, yp, row0, rows, w.K, rb); \
+                } else {                                                                             \
+                    if (acc) gemv_acc_packed_tiled_kernel<TILE, Type::Q2_K><<<grid, 256, 0, stream_>>>(Wp, xp, yp, row0, rows, w.K, rb); \
+                    else     gemv_packed_tiled_kernel<TILE, Type::Q2_K><<<grid, 256, 0, stream_>>>(Wp, xp, yp, row0, rows, w.K, rb); \
+                }
+            if (tile == 8) { DISPATCH_TILE(8) } else { DISPATCH_TILE(16) }
+            #undef DISPATCH_TILE
+            check(cudaGetLastError(), acc ? "gemv_acc packed tiled launch" : "gemv packed tiled launch");
+            return 0;
+        }
+        const int row_bytes = int(native_row_bytes(w.type, w.K));
+        if (acc) {
+            gemv_acc_packed_kernel<<<rows, kBlock, 0, stream_>>>(Wp, (const float*)x.cuda_buf, (float*)y.cuda_buf, row0, rows, w.K, w.type, row_bytes);
+            check(cudaGetLastError(), "gemv_acc packed launch");
+        } else {
+            gemv_packed_kernel<<<rows, kBlock, 0, stream_>>>(Wp, (const float*)x.cuda_buf, (float*)y.cuda_buf, row0, rows, w.K, w.type, row_bytes);
+            check(cudaGetLastError(), "gemv packed launch");
+        }
+        return 0;
+    }
+
     int gemv(const WeightMatrix& w, int row0, int rows, const DeviceBuffer& x, DeviceBuffer& y) override {
         bind();
         if (native_quant_) {
             auto it = gpu_packed_.find(w.native);
-            if (it != gpu_packed_.end()) {
-                int row_bytes = int(native_row_bytes(w.type, w.K));
-                gemv_packed_kernel<<<rows, kBlock, 0, stream_>>>(it->second, (const float*)x.cuda_buf,
-                                 (float*)y.cuda_buf, row0, rows, w.K, w.type, row_bytes);
-                check(cudaGetLastError(), "gemv packed launch");
-                return 0;
-            }
+            if (it != gpu_packed_.end()) return launch_packed(it->second, w, x, y, row0, rows, false);
         }
         float* W = gpu_w(w);
         if (!W) { fprintf(stderr, "cuda gemv: no gpu weight for native %p\n", w.native); return 1; }
@@ -543,13 +792,7 @@ public:
         bind();
         if (native_quant_) {
             auto it = gpu_packed_.find(w.native);
-            if (it != gpu_packed_.end()) {
-                int row_bytes = int(native_row_bytes(w.type, w.K));
-                gemv_acc_packed_kernel<<<rows, kBlock, 0, stream_>>>(it->second, (const float*)x.cuda_buf,
-                                 (float*)y.cuda_buf, row0, rows, w.K, w.type, row_bytes);
-                check(cudaGetLastError(), "gemv_acc packed launch");
-                return 0;
-            }
+            if (it != gpu_packed_.end()) return launch_packed(it->second, w, x, y, row0, rows, true);
         }
         float* W = gpu_w(w);
         if (!W) { fprintf(stderr, "cuda gemv_acc: no gpu weight\n"); return 1; }
@@ -641,6 +884,7 @@ public:
               const DeviceBuffer& src, size_t soff, size_t n) override {
         bind();
         if (n == 0) return;
+        nw_log_memcpy("copy D2D", n, cudaMemcpyDeviceToDevice);
         check(cudaMemcpyAsync((uint8_t*)dst.cuda_buf + doff, (uint8_t*)src.cuda_buf + soff, n, cudaMemcpyDeviceToDevice, stream_), "copy D2D");
     }
 

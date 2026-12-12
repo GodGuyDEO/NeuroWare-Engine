@@ -602,7 +602,8 @@ void Forward::qk_norm(DeviceBuffer & b, const DeviceBuffer & w,
 }
 
 bool Forward::run_range(const std::vector<int> & tokens, int start_pos,
-                        std::vector<float> * logits, std::string & err, bool record) {
+                        std::vector<float> * logits, std::string & err, bool record,
+                        int* argmax_token) {
     if (tokens.empty()) { err = "empty token sequence"; return false; }
     if (start_pos < 0 || start_pos + int(tokens.size()) > max_pos) {
         err = "sequence runs past max_pos"; return false;
@@ -815,7 +816,7 @@ bool Forward::run_range(const std::vector<int> & tokens, int start_pos,
             accum(L.moe ? "moe" : "mlp", _t); }
         }
     }
-    if (logits) {
+    if (logits || argmax_token) {
         { const auto _t = tick("logits.norm");
         dev.rmsnorm(*xb, *output_norm, *xnb, n_embd, rms_eps);
         accum("logits.norm", _t); }
@@ -823,8 +824,12 @@ bool Forward::run_range(const std::vector<int> & tokens, int start_pos,
         if (!gemv_ok(dev.gemv_all(*(tied_output_ ? token_embd : output_w), *xnb, *logits_b), "lm_head", -1, err)) return false;
         accum("logits.gemv", _t); }
         { const auto _t = tick("logits.read");
-        logits->resize(size_t(n_vocab));
-        dev.get(*logits_b, logits->data(), 0, logits_b->size);
+        if (argmax_token) {
+            *argmax_token = dev.argmax_device(*logits_b, n_vocab);   // device argmax, 4-byte D2H
+        } else {
+            logits->resize(size_t(n_vocab));
+            dev.get(*logits_b, logits->data(), 0, logits_b->size);
+        }
         accum("logits.read", _t); }
     }
     if (prof && prof_dev) { dev.timer_end(whole_slot); }
@@ -1059,6 +1064,16 @@ bool Forward::prefill(const std::vector<int> & prompt,
 
 bool Forward::step(int token, std::vector<float> & logits, std::string & err) {
     if (!run_range({token}, next_pos_, &logits, err)) { return false; }
+    next_pos_ += 1;
+    return true;
+}
+bool Forward::prefill_argmax(const std::vector<int> & prompt, int & next, std::string & err) {
+    if (!run_range(prompt, next_pos_, nullptr, err, true, &next)) { return false; }
+    next_pos_ += int(prompt.size());
+    return true;
+}
+bool Forward::step_argmax(int token, int & next, std::string & err) {
+    if (!run_range({token}, next_pos_, nullptr, err, true, &next)) { return false; }
     next_pos_ += 1;
     return true;
 }

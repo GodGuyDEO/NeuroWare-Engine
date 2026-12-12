@@ -25,13 +25,31 @@ and GGUF reader; the two are independently versioned.
 - `core/test_kvt.cpp` verifies the windowed KV-cache reclaimer (evict → host
   archive).
 
+## Release state (locked)
+
+- Primary engine for old/odd/used GPUs (NVIDIA/AMD/Intel), CPUs, and exotics
+  that llama.cpp does not target.
+- Non-goal: CUDA tok/s parity with llama.cpp. CUDA is a regression-guarded
+  supported backend, not a parity target.
+- Documented floors (qwen2.5-0.5b Q4_K_M): CUDA sm_75 ~75 tok/s; GL ~1.3 tok/s
+  (2080 Ti); Fermi GT 335M GL 3.3 texture ~0.24 t/s full gen (0.5B).
+- Architectural-only rule: no further isolated GEMV kernel/layout variants —
+  both backends are at their measured floors; future work must be architectural
+  (execution model, persistent kernels, weight-traffic-reducing fusion, or a
+  target-silicon quant layout).
+- Fermi baseline (on-box, M11x R2): `results/machines/M11x-R2-Fermi-20261212/`
+  — 0.5B forward argmax 90=90 (max_rel 1.6e-5), gen tokens identical, ~0.24 t/s.
+- Known issues (e.g. the pre-existing `test-forward-block` hang): see [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
+
 ## Build
 
-    g++ -std=c++17 -O2 -I core core/engine.cpp core/forward.cpp core/test_forward.cpp -o /tmp/nw-test-forward -ldl
+    core/build.sh --all
 
-Or use the wrapper, which builds and runs the full test set:
+Builds every test binary (plus the sm_75 CUDA logits test when nvcc is present)
+into /tmp. Single target / run: `sh core/build.sh <model.gguf> [args...]`.
 
-    core/build.sh
+Headless Fermi (no DISPLAY): pin the GPU and force the GL 3.3 texture path when
+running, e.g. `NW_GL_DEVICE=1 NW_GL_FORCE=texture`.
 
 See [`core/engine.h`](core/engine.h) and the inline tier ops in
 [`core/forward.h`](core/forward.h).

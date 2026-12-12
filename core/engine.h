@@ -192,6 +192,13 @@ struct Device {
         return gemv(w, 0, w.N, x, y);
     }
 
+    // Device-side greedy argmax over a vocab row: returns the token id, writing
+    // only 4 bytes back (no full logits D2H). Default (non-CUDA) returns -1;
+    // CudaDevice implements it with a block-reduction kernel.
+    virtual int argmax_device(const DeviceBuffer & logits, int n_vocab) {
+        (void)logits; (void)n_vocab; return -1;
+    }
+
     // y[row0 + i] += W[row0 + i] . x. Same resident-row contract as gemv.
     // Folds a residual add into the projection: one dispatch instead of two,
     // which matters because decode is dispatch-bound (~10 us per GL call).
